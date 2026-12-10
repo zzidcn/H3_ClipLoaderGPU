@@ -2,6 +2,24 @@
 
 ComfyUI 自定义节点：让 MiniMax H3 的文本编码器在**显卡上**完成编码，编码结束后再让 DiT 上卡采样，两者不抢显存。
 
+## 已验证不可行：ClipProj 4B/8B 投影（2026-12-11）
+
+拿 [ComfyUI-ClipProj](https://github.com/nicolab28/ComfyUI-ClipProj) 的「小编码器 + 学到的线性投影替代 32B」在本机试过：能跑、确实省时间，但**角色的空间关系会错**，不作生产方案。
+
+| 配置 | 整段（段 3 / 158 帧） | 采样 | 左右位置 |
+|---|---|---|---|
+| 32B int8 / CPU（本机生产） | 11.4 分钟 | 60.85 s/it | 正确 |
+| 4B + `ClipProjApply` | 9.0 分钟 | 61.30 s/it | 颠倒 |
+| 8B + `ClipProjApply` | 9.8 分钟 | 61.31 s/it | 颠倒 |
+
+剧本写明「潭羊羊在画面右侧、邵羊羊在画面左侧」，32B 遵守，4B 和 8B 都做反。换更大的 8B（cos_test 0.8207，比 4B 的 0.8116 还高）没有解决 —— 所以这是**线性投影本身丢掉了可数/结构属性**，不是编码器不够大。
+
+三条顺带实测：
+
+- 单卡别用 all-in-one `ClipProjLoader`：它把编码器 pin 在卡上，实测采样劣化到 **117.85 s/it**（比 32B 慢一倍）。要用官方的 `CLIPLoader → ClipProjApply`。
+- Comfy-Org 导出的 4B/8B 编码器可能剥掉 `visual.*`（4B 的 fp8_scaled 就是）。缺视觉塔时参考图失效，细节会退化：粗瓷碗从两个变一个、票根文字糊成色块。
+- 判断有没有视觉塔，直接读 safetensors header 里的 `visual.merger.linear_fc2.weight`：shape[0] 是 2560/4096/5120 分别对应 4B/8B/32B，缺失就是纯文本塔。
+
 ## 先说结论：16 GB 卡上不划算
 
 在 RX 9060 XT 16 GB + ROCm gfx1200 上实测，把 H3 文本编码器搬上显卡**没有收益，反而更慢**：
