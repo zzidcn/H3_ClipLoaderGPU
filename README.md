@@ -1,6 +1,6 @@
 # H3 文本编码加速器（H3_ClipAccel）
 
-MiniMax-H3 的文本编码器是 Qwen3VL-32B，int8 权重 27 GB。在 16 GB 卡上它只能跑 CPU，单段编码 **96.5 秒**。本节点把这一段改成 llama.cpp + GGUF，用 GPU 跑 30 层：
+MiniMax-H3 的文本编码器是 Qwen3VL-32B，int8 权重 27 GB。在 16 GB 的 AMD RX 9060 XT 上，它只能跑 CPU，单段编码 **96.5 秒**。本节点把这一段改成 llama.cpp + GGUF，用 AMD GPU（ROCm）跑 30 层：
 
 ```
 首次（无缓存）  视觉塔 47 s + llama.cpp 14 s  ≈ 61 s
@@ -8,6 +8,43 @@ MiniMax-H3 的文本编码器是 Qwen3VL-32B，int8 权重 27 GB。在 16 GB 卡
 ```
 
 节点名保留旧类名 `H3_ClipLoaderGPU`，显示名改为「H3 文本编码加速器」。它不只做加载，是编码阶段加速的总入口：选路、抓输入、算 conditioning、复用缓存都在这一个节点里。
+
+---
+
+## 适用设备
+
+**实测环境**（本文所有数字都来自这一套）：
+
+| 项 | 配置 |
+|---|---|
+| GPU | **AMD Radeon RX 9060 XT 16 GB**（RDNA4 / gfx1200 / RX 9000 系） |
+| CPU | AMD Ryzen 7 9700X，8 核 16 线程 |
+| 内存 | 64 GB DDR5 |
+| 系统 | Windows 11 |
+| ROCm | 7.16 |
+| PyTorch | 2.14.0 + rocm10.1 |
+| ComfyUI | 0.48.0 |
+| llama-cpp-python | 0.3.44（ROCm 预编译 wheel） |
+
+**这个节点是围绕 16 GB 显存设计的。** 编码阶段分两段跑，两段不重叠：
+
+| 阶段 | 显存峰值 |
+|---|---|
+| 视觉塔（bf16，GPU） | 约 8 GB |
+| llama.cpp Q4_K_M，ngl=30 | 约 10 GB |
+
+所以 16 GB 刚好够。节点在就地重建前会查 `torch.cuda.mem_get_info()`，可用显存低于 10 GB 就直接回退原生 CPU 路径，不会硬撑到 OOM。
+
+**其他平台**：
+
+| 平台 | 状态 |
+|---|---|
+| AMD RX 9000 系（RDNA4，gfx1200 / gfx1201）+ ROCm | **已实测** |
+| 其他 AMD + ROCm（RDNA3 及更早） | 理论可行，需换对应架构的 llama-cpp-python wheel，**未实测** |
+| NVIDIA + CUDA | 理论可行，需换 CUDA 版 llama-cpp-python，**未实测** |
+| Apple Silicon / Metal | **需要改代码**：节点里直接用了 `torch.cuda.mem_get_info()` 和 `cuda:0` 设备串 |
+
+强调「90 系」的原因是 **ROCm 对 `gfx1200` 的正式支持到 6.4 之后才有**，ROCm 版本不够根本装不上这张卡；并不是节点只能在 90 系上跑。
 
 ---
 
@@ -205,7 +242,7 @@ ComfyUI 进程残留占着显存时，llama.cpp 只会把部分层放上卡，�
 
 节点在菜单里叫「H3 文本编码加速器」，类名 `H3_ClipAccel`，旧类名 `H3_ClipLoaderGPU` 仍可用。
 
-`llama-cpp-python` 需要 ROCm 预编译版（本机 0.3.44）。本地 DLL 已含 mrope sections 与 llama_batch.pos 四分量支持。
+`llama-cpp-python` 需要 **ROCm 预编译版**（实测 0.3.44）。本地 DLL 已含 mrope sections 与 `llama_batch.pos` 四分量支持。CUDA 版是另一套 build，本节点没有在其上验证过。
 
 ### 发布前检查
 
