@@ -21,4 +21,6 @@ config.local.*
 *.log
 *.tmp
 .cache/
+# 节点编码缓存（cond.npy / pairs.pkl / 参考图），体积数百 MB，绝不入库
+_cache/
 node.zip
