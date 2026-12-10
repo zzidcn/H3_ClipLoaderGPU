@@ -15,8 +15,10 @@ Thumbs.db
 config.local.*
 *.key
 *.pem
+.registry_token
 
 # 日志与临时产物
 *.log
 *.tmp
 .cache/
+node.zip
