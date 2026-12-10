@@ -2,6 +2,19 @@
 
 ComfyUI 自定义节点：让 MiniMax H3 的文本编码器在**显卡上**完成编码，编码结束后再让 DiT 上卡采样，两者不抢显存。
 
+## 先说结论：16 GB 卡上不划算
+
+在 RX 9060 XT 16 GB + ROCm gfx1200 上实测，把 H3 文本编码器搬上显卡**没有收益，反而更慢**：
+
+| 配置 | 编码耗时 | DiT 采样 |
+|---|---|---|
+| int8 TE / CPU | 286.7 s | 113.87 s/it |
+| int4 TE / CPU | 286.4 s | 113.87 s/it |
+| int4 TE / GPU 全量常驻 | 未单独计时 | 259.68 s/it |
+| int4 TE / GPU 全量 + 编码后卸载 | **> 573 s，超时未完成** | 未测 |
+
+瓶颈不在算力。int4 convrot 是自定义量化格式，ROCm 上每层反量化的 kernel 开销压不住；叠加 aimdo 的 VBAR 分配器在 12.85 GB 占用下反复换页。所以节点默认值站 `default`（等同官方 CLIPLoader），`cuda` 两档留给换大卡或改跑 int8 满精度时再验。
+
 ## 解决什么问题
 
 ComfyUI 0.48 开启 `--enable-dynamic-vram` 后：
@@ -38,7 +51,7 @@ model_options["initial_device"] = torch.device("cuda:0")   # 关键
 |---|---|
 | `clip_name` | 文本编码器文件；选 `auto` 会按体积从大到小挑第一个放得下的档位 |
 | `type` | 与官方 CLIPLoader 一致，H3 用 `minimax` |
-| `device` | `cuda:0` / `default` / `cpu` |
+| `device` | `default`（默认，同官方）/ `cpu` / `cuda:0 用完即卸`（编码完立刻释放显存）/ `cuda:0`（全量常驻，会把 DiT 挤成半驻留） |
 | `strict` | `否`：放不下自动回退 CPU；`是`：放不下直接报错，便于确认是否真上卡 |
 | `precheck` | 开：加载前用文件体积估一次显存，省掉一次 OOM 尝试（OOM 回退要白花几十秒） |
 
@@ -56,10 +69,23 @@ model_options["initial_device"] = torch.device("cuda:0")   # 关键
 ## 时序
 
 ```
-CLIPLoader(GPU) → TE 进显存编码 → 编码完卸载 → DiT 进显存采样
+default / cpu：       TE 在 CPU 编码 → DiT 进显存采样
+cuda:0 用完即卸：     TE 整份进显存编码 → 编码完立即卸载释放 → DiT 进显存采样
+cuda:0：              TE 整份进显存编码 →（不卸载）→ DiT 只能在半驻留状态采样
 ```
 
-编码与采样不重叠，因此不会互相挤显存。
+卸载走 `ModelPatcherDynamic.unpatch_model` → `partially_unload` → `vbar.free_memory`，在 aimdo 动态显存下能把 VBAR 占的显存真正还回去，这点已实测确认。
+
+## 为什么不做「部分层上卡」
+
+原本想在 TE 上只放 6 GB、其余留在内存。查源码发现这套环境做不到：
+
+```python
+# comfy/model_patcher.py:2221  ModelPatcherDynamic.patch_model
+assert not load_weights     # 注释：自定义节点作者请改用 load_models_gpu()
+```
+
+aimdo 动态模式用的是 `ModelPatcherDynamic`，它的 `load()`（1935 行）根本不读 `lowvram_model_memory`，而是走 VBAR 分配器整份映射，没有「按预算逐层」这回事。官方的 lowvram 逐层逻辑只存在于静态 `ModelPatcher`（1009-1138 行），也就是**关掉 `--enable-dynamic-vram` 才生效**。生态里 ComfyUI-MultiGPU 的 `virtual_vram_gb` 是同一思路，它的文档也写明 aimdo 环境下只对主设备保持 aimdo、其他设备回退 legacy patching，同样踩不到这条路。
 
 
 ## 通过 ComfyUI Registry 安装（版本管理）
