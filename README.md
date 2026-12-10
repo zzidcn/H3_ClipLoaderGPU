@@ -12,8 +12,27 @@ ComfyUI 自定义节点：让 MiniMax H3 的文本编码器在**显卡上**完�
 | int4 TE / CPU | 286.4 s | 113.87 s/it |
 | int4 TE / GPU 全量常驻 | 未单独计时 | 259.68 s/it |
 | int4 TE / GPU 全量 + 编码后卸载 | **> 573 s，超时未完成** | 未测 |
+| int4 TE / GPU 全量 + 用完即卸（2026-12-10 复测） | **> 302 s，未完成** | 未测 |
+| int4 TE / GPU 部分上卡 10 GB（2026-12-10） | **> 498 s，未完成** | 未测 |
+| DisTorch2 expert 9.5 GB（2026-12-10 对照） | **> 517 s，未完成** | 未测 |
+| **int8 TE / CPU（生产基准，同日复测）** | **280 s** | **60.85 s/it** |
 
-瓶颈不在算力。int4 convrot 是自定义量化格式，ROCm 上每层反量化的 kernel 开销压不住；叠加 aimdo 的 VBAR 分配器在 12.85 GB 占用下反复换页。所以节点默认值站 `default`（等同官方 CLIPLoader），`cuda` 两档留给换大卡或改跑 int8 满精度时再验。
+瓶颈不在算力。int4 convrot 是自定义量化格式，ROCm 上每层反量化的 kernel 开销压不住；叠加 aimdo 的 VBAR 分配器在 12.85 GB 占用下反复换页。所以节点默认值站 `default`（等同官方 CLIPLoader），`cuda` 各档留给换大卡或改跑 int8 满精度时再验。
+
+### 部分上卡：已实测不可用，仅留档
+
+`cuda:0 部分上卡` 需要在启动时加 `--disable-dynamic-vram`（否则 `ModelPatcherDynamic.patch_model` 的 `assert not load_weights` 会直接拒绝），此时走静态 `ModelPatcher` 的 lowvram 逐层逻辑，日志会出现：
+
+```
+loaded partially; 10240.00 MB usable, 9552.44 MB loaded, 4706.33 MB offloaded
+```
+
+分配本身是成功的（9.55 GB 上卡 / 4.7 GB 留内存），但编码从 280 s 劣化到 **498 s 以上**：上卡那部分算得快，留内存那部分每层都要跨 PCIe 搬一次，搬运算术赢不了纯 CPU 的连续读。
+
+同条件下的第三方对照（ComfyUI-MultiGPU 的 `CLIPLoaderDisTorch2MultiGPU`，expert 模式 `cuda:0,9.5gb;cpu,*`）分配几乎一样（9.73 GB / 4.53 GB），但更慢（>517 s），因为它把 258 个极小的 norm 层单独钉在卡上，反而增加了往返同步。该仓库 2026-09-30 已归档，且与 ComfyUI 0.48 不兼容（`lowvram_available` 已被移除）。
+
+附带发现：静态模式下 `interrupt` 后 `finally` 里的 `unpatch_model` **能正常执行**（实测 4432 ms 退回内存）；动态模式则不会，TE 会一直占着显存直到杀进程。
+
 
 ## 解决什么问题
 
@@ -41,7 +60,7 @@ model_options["initial_device"] = torch.device("cuda:0")   # 关键
 
 ## 安装
 
-把本目录放到 `ComfyUI/custom_nodes/H3_ClipDevice/`，重启 ComfyUI。
+把本目录放到 `ComfyUI/custom_nodes/H3_ClipLoaderGPU/`，重启 ComfyUI。
 
 节点在菜单里叫 **H3 CLIP Loader (可上显卡)**，类名 `H3_ClipLoaderGPU`。
 
@@ -51,7 +70,8 @@ model_options["initial_device"] = torch.device("cuda:0")   # 关键
 |---|---|
 | `clip_name` | 文本编码器文件；选 `auto` 会按体积从大到小挑第一个放得下的档位 |
 | `type` | 与官方 CLIPLoader 一致，H3 用 `minimax` |
-| `device` | `default`（默认，同官方）/ `cpu` / `cuda:0 用完即卸`（编码完立刻释放显存）/ `cuda:0`（全量常驻，会把 DiT 挤成半驻留） |
+| `device` | `default`（默认，同官方）/ `cpu` / `cuda:0 部分上卡`（按 `vram_gb` 预算逐层放，需 `--disable-dynamic-vram`；**实测不可用，见上**）/ `cuda:0 用完即卸`（编码完立刻释放显存）/ `cuda:0`（全量常驻，会把 DiT 挤成半驻留） |
+| `vram_gb` | 仅 `部分上卡` 生效，给编码器的显存预算，默认 10、范围 6~14 |
 | `strict` | `否`：放不下自动回退 CPU；`是`：放不下直接报错，便于确认是否真上卡 |
 | `precheck` | 开：加载前用文件体积估一次显存，省掉一次 OOM 尝试（OOM 回退要白花几十秒） |
 

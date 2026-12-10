@@ -82,6 +82,7 @@ _CPU = torch.device("cpu")
 
 MODE_FULL = "cuda:0"
 MODE_UNLOAD = "cuda:0 用完即卸"
+MODE_PART = "cuda:0 部分上卡"
 MODE_DEFAULT = "default"
 MODE_CPU = "cpu"
 
@@ -145,8 +146,11 @@ class H3ClipLoaderGPU:
                 "type": (_clip_type_list(),),
             },
             "optional": {
-                "device": ([MODE_DEFAULT, MODE_CPU, MODE_UNLOAD, MODE_FULL],
+                "device": ([MODE_DEFAULT, MODE_CPU, MODE_PART, MODE_UNLOAD, MODE_FULL],
                            {"advanced": True}),
+                "vram_gb": ("FLOAT", {"default": 10.0, "min": 6.0, "max": 14.0,
+                                      "step": 0.5, "advanced": True,
+                                      "tooltip": "仅「部分上卡」生效：给编码器的显存预算，其余层留内存按需搬。"}),
                 "strict": ([_FALLBACK, "是（放不下直接报错）"],),
                 "precheck": (["开（先算显存再加载）", "关（直接加载）"],),
             },
@@ -158,10 +162,11 @@ class H3ClipLoaderGPU:
     CATEGORY = "model/loaders"
     DESCRIPTION = (
         "和官方 CLIPLoader 一样，但 device 多了 cuda 选项。\n"
-        "实测（RX 9060 XT 16 GB）：H3 int4 编码器上卡后编码 >573 秒，"
-        "比 CPU 的 286 秒更慢，所以默认站在 default 上。\n"
+        "实测（RX 9060 XT 16 GB）：H3 int4 编码器整份上卡后编码 >302 秒未完成，"
+        "比 CPU 的 280 秒更慢（12.85 GB 溢出到 GTT 共享显存），所以默认站 default。\n"
+        "cuda:0 部分上卡 = 只放 vram_gb 预算内的层，需启动时 --disable-dynamic-vram。\n"
         "cuda:0 用完即卸 = 编码完立刻释放显存，换大卡时可试。\n"
-        "cuda:0 = 全量常驻，会把 DiT 挤成半驻留（s/it 113→260），仅对照。\n"
+        "cuda:0 = 全量常驻，会把 DiT 挤成半驻留，仅对照。\n"
         "clip_name=auto 会按体积从大到小挑第一个放得下的档位。"
     )
 
@@ -197,13 +202,64 @@ class H3ClipLoaderGPU:
         clip.encode_from_tokens = wrapped_encode
         return clip
 
-    def load_clip(self, clip_name, type="minimax", device=MODE_UNLOAD,
-                  strict=_FALLBACK, precheck="开（先算显存再加载）"):
+    # ── 部分上卡：只在静态 ModelPatcher 下有效（需 --disable-dynamic-vram）──
+    # 动态模式下 ModelPatcherDynamic.patch_model 会 assert not load_weights，
+    # 所以这条路径必须先关掉 aimdo，否则上卡指令直接被拒。
+    @staticmethod
+    def _install_partial(clip, target, budget_bytes, tag="[H3-CLIP-GPU]"):
+        patcher = clip.patcher
+        orig_encode = clip.encode_from_tokens
+        stats = {"patch_ms": 0.0, "unpatch_ms": 0.0, "n": 0}
+
+        # encode 内部会调 load_model -> load_models_gpu，那会按全量重算预算，
+        # 把我们手动设的 lowvram 预算冲掉，所以这一步置空。
+        clip.load_model = lambda *a, **kw: None
+
+        def wrapped_encode(tokens, *a, **kw):
+            t = time.time()
+            err = None
+            try:
+                patcher.patch_model(device_to=target,
+                                    lowvram_model_memory=budget_bytes)
+            except Exception as e:
+                err = e
+                print("%s ⚠️ 部分上卡失败：%s" % (tag, e))
+            stats["patch_ms"] = (time.time() - t) * 1000
+            used_on_card = _used_of(target) / 2**30
+            print("%s 上卡 %.0f ms | 预算 %.2f GB | 显存实占 %.2f GB"
+                  % (tag, stats["patch_ms"], budget_bytes / 2**30, used_on_card))
+            try:
+                return orig_encode(tokens, *a, **kw)
+            finally:
+                t2 = time.time()
+                try:
+                    patcher.unpatch_model(device_to=_CPU)
+                except Exception as e:
+                    print("%s 卸载失败：%s" % (tag, e))
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                stats["unpatch_ms"] = (time.time() - t2) * 1000
+                stats["n"] += 1
+                print("%s 第 %d 次完成：卸载 %.0f ms | 卸载后显存实占 %.2f GB"
+                      % (tag, stats["n"], stats["unpatch_ms"],
+                         _used_of(target) / 2**30))
+
+        clip.encode_from_tokens = wrapped_encode
+        return clip
+
+    def load_clip(self, clip_name, type="minimax", device=MODE_DEFAULT,
+                  vram_gb=10.0, strict=_FALLBACK,
+                  precheck="开（先算显存再加载）"):
         t0 = time.time()
+        partial = device == MODE_PART
         unload_after = device == MODE_UNLOAD
-        gpu_mode = device in (MODE_FULL, MODE_UNLOAD)
-        target = torch.device("cuda:0") if gpu_mode else None
-        do_precheck = precheck.startswith("开") and target is not None
+        full_gpu = device in (MODE_FULL, MODE_UNLOAD)
+        target = torch.device("cuda:0") if (full_gpu or partial) else None
+        budget = int(min(14.0, max(6.0, float(vram_gb))) * 2**30)
+        # 部分上卡本来就装不下整份，跳过"整份放不下就回 CPU"的预判
+        do_precheck = precheck.startswith("开") and target is not None and not partial
         free0 = _free_of(target) if target is not None else 0
 
         # ── 选档 ────────────────────────────────────────────────
@@ -236,14 +292,15 @@ class H3ClipLoaderGPU:
                       embedding_directory=folder_paths.get_folder_paths("embeddings"),
                       clip_type=clip_type)
 
-        def _opts(gpu):
+        def _opts(gpu, init_on_gpu=True):
             o = {}
             if gpu:
                 o["load_device"] = target
                 o["offload_device"] = _CPU
-                # initial_device 与 load_device 相同 → sd.py:310 命中
-                # force_full_load，整份上卡。编码后由 _install_unload 释放。
-                o["initial_device"] = target
+                # 全量/用完即卸：initial_device 与 load_device 相同 → sd.py:310
+                # 命中 force_full_load，整份上卡。
+                # 部分上卡：必须留在 CPU 起，否则同样被整份加载，预算形同虚设。
+                o["initial_device"] = target if init_on_gpu else _CPU
             else:
                 o["load_device"] = o["offload_device"] = _CPU
             return o
@@ -254,7 +311,7 @@ class H3ClipLoaderGPU:
 
         clip = None
         try:
-            clip = comfy.sd.load_clip(model_options=_opts(on_gpu), **kwargs)
+            clip = comfy.sd.load_clip(model_options=_opts(on_gpu, init_on_gpu=not partial), **kwargs)
         except RuntimeError as e:
             msg = str(e).lower()
             oom = "out of memory" in msg or "outofmemory" in msg
@@ -280,8 +337,19 @@ class H3ClipLoaderGPU:
                 note = (note + " | " if note else "") + "卸载包装失败：%s" % e
                 print("[H3-CLIP-GPU] ⚠️ %s" % note)
 
+        # ── 部分上卡：按预算逐层放，编码后全部退回 CPU ────────────
+        if on_gpu and partial:
+            try:
+                clip = self._install_partial(clip, target, budget)
+                note = (note + " | " if note else "") + (
+                    "部分上卡 %.1f GB 预算（需 --disable-dynamic-vram 才生效）"
+                    % (budget / 2**30))
+            except Exception as e:
+                note = (note + " | " if note else "") + "部分上卡包装失败：%s" % e
+                print("[H3-CLIP-GPU] ⚠️ %s" % note)
+
         # ── 自检 ────────────────────────────────────────────────
-        used = _used_of(target) if (on_gpu and target is not None) else 0
+        used = _used_of(target) if (on_gpu and full_gpu and target is not None) else 0
         cost = time.time() - t0
         real_dev = str(getattr(clip, "device", "?"))
         place = (device if on_gpu else "cpu")
