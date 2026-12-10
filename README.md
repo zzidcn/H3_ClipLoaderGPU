@@ -61,6 +61,18 @@ CLIPLoader(GPU) → TE 进显存编码 → 编码完卸载 → DiT 进显存采�
 
 编码与采样不重叠，因此不会互相挤显存。
 
+
+## 通过 ComfyUI Registry 安装（版本管理）
+
+发布后可在 ComfyUI Manager 里直接搜 `H3 CLIP Loader` 安装与更新，无需手动 clone。
+
+也可以命令行：
+
+```bash
+comfy node install h3-clip-loader-gpu
+```
+
+仓库信息见 `pyproject.toml` 的 `[tool.comfy]` 段。
 ## 发布前检查（防止本地私人信息外泄）
 
 仓库自带一个提交前拦截，扫描**已跟踪 + 待提交**的文件：
@@ -80,3 +92,4 @@ python tools/install_hooks.py              # 装成 pre-commit，每次提交自
 ## 许可
 
 MIT
+
