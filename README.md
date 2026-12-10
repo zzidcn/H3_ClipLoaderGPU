@@ -61,6 +61,22 @@ CLIPLoader(GPU) → TE 进显存编码 → 编码完卸载 → DiT 进显存采�
 
 编码与采样不重叠，因此不会互相挤显存。
 
+## 发布前检查（防止本地私人信息外泄）
+
+仓库自带一个提交前拦截，扫描**已跟踪 + 待提交**的文件：
+
+```bash
+python tools/check_sensitive.py            # 手动全量检查
+python tools/install_hooks.py              # 装成 pre-commit，每次提交自动跑
+```
+
+拦截规则分两类：
+
+- **通用硬规则**（写死在脚本里，可公开）：本地盘符路径、Unix 家目录、密钥前缀、私钥块、内网地址、超大文件、二进制/媒体文件
+- **私人词表**：把本机项目名、角色名、真名等写进 `.private_words.txt`（已 gitignore，不会入库），脚本逐行匹配，命中即拒
+
+模板见 `.private_words.example.txt`。误报就把规则改精确，不要直接 `--no-verify` 绕过。
+
 ## 许可
 
 MIT
