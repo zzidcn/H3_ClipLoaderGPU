@@ -1,18 +1,18 @@
 [project]
 name = "h3-clip-loader-gpu"
-version = "1.4.0"
-description = "让 MiniMax H3 的文本编码器在显卡上编码，绕开 aimdo 的强制 CPU；含显存预判、自动选档、实占显存自检"
+version = "1.5.0"
+description = "MiniMax-H3 文本编码加速：llama.cpp + GGUF 把 32B 编码器从 CPU 的 96.5 秒压到 61 秒（首次）/ 28 毫秒（缓存），含指纹缓存、就地重建与显存自检"
 license = { text = "MIT" }
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
-keywords = ["comfyui", "minimax", "h3", "text-encoder", "vram", "rocm"]
+keywords = ["comfyui", "minimax", "h3", "text-encoder", "llama.cpp", "gguf", "rocm"]
 
 [project.urls]
 Repository = "https://github.com/zzidcn/H3_ClipLoaderGPU"
 
 [tool.comfy]
 PublisherId = "zzidcn"
-DisplayName = "H3 CLIP Loader (可上显卡)"
+DisplayName = "H3 文本编码加速器"
 Icon = ""
 requires-comfyui = ">=0.3.0"

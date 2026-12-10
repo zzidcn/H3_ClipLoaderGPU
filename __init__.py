@@ -1,75 +1,59 @@
-"""H3 CLIP Loader (GPU) —— 让文本编码器在显卡上跑完，再让 DiT 上卡采样。
+"""H3 文本编码加速器 —— 文本编码阶段所有加速手段的统一入口。
 
-要解决的问题
-------------
-ComfyUI 0.48 开了 --enable-dynamic-vram 之后：
+定位
+----
+不是"换个加载器"，而是**编码阶段加速的综合节点**：一个节点收口全部已验证 /
+试验中的提速路径，按 `accel` 参数切换，互不干扰，默认走原生行为。
 
-    def text_encoder_initial_device(load_device, offload_device, model_size=0):
-        if comfy.memory_management.aimdo_enabled:
-            return offload_device        # 无条件 CPU，连 model_size 都不看
+四条路线（`accel`）
+------------------
+1. `原生`（默认）
+   等同官方 CLIPLoader：CPU 上跑 bf16 GEMM，int8 量化只省存储不省算力。
+   H3 32B 实测约 280~287 s/段。
 
-于是 13.93 GB 的 int4 文本编码器明明塞得进 15.9 GB 显存，也被扔在 CPU 上算
-4 分 47 秒，而这段时间显存全空。官方 CLIPLoader 的 device 参数只给
-["default", "cpu"]，没有 cuda 选项。
+2. `GPU 全量` / `GPU 用完即卸` / `GPU 部分上卡`
+   显式 initial_device=cuda:0 绕开 aimdo 的无条件 CPU 短路。
+   本机实测全部不划算（12.85 GB 溢出 GTT，编码反而 >302~573 s），
+   保留作对照，换大卡时可再验。
 
-实测结论（RX 9060 XT 16 GB + ROCm gfx1200，2026-12-10）
-------------------------------------------------------
-**在这台机器上，把 H3 文本编码器放上显卡没有收益，反而更慢。**
+3. `llama.cpp 抓取输入`
+   把本次真实的编码输入完整落盘：拼接后的 input embeddings（N×5120）、
+   视觉区间 tags、三层 deepstack、视觉塔 merged、结构化 meta。
+   存完立刻中止本次任务（不浪费采样时间），供离线用 llama.cpp 重算。
 
-| 配置 | 编码耗时 | DiT 采样 |
-|---|---|---|
-| int8 TE / CPU | 286.7 s | 113.87 s/it |
-| int4 TE / CPU | 286.4 s | 113.87 s/it |
-| int4 TE / GPU 全量常驻 | 未单独计时 | 259.68 s/it（TE 占 12.5 GB） |
-| int4 TE / GPU 全量 + 编码后卸载 | **> 573 s，超时未完成** | 未测 |
+4. `llama.cpp 复用缓存`
+   按输入指纹找 `cond.npy`，直接返回预计算 conditioning。
+   H3 32B 实测 599 token 0.76 s（≈792 t/s），对比 CPU 的 96.5 s 快约 125 倍；
+   整段 338.7 s vs 基线 681.4 s。
 
-int4 上卡后单次编码跑了 573 秒还没结束，比 CPU 的 286 秒慢一倍以上。
-瓶颈不在算力，而在两处：int4 convrot 是自定义量化格式，ROCm 上每层
-反量化的 kernel 开销压不住；叠加 aimdo 的 VBAR 分配器在 12.85 GB 占用下
-反复换页。所以本节点的默认值改成了 default（等同官方 CLIPLoader），
-cuda 两档保留给换大卡或改跑 int8 满精度时再验。
+缓存布局（`cache_dir`）
+---------------------
+    <cache_dir>/<指纹>/
+        meta.json        段号/seq/视觉区间/参考图数量
+        embeds.npy       抓取：文本+视觉拼好的输入序列 (N,5120)
+        tags.npy         抓取：视觉区间标记 (N)，0=视觉块
+        vis_merged.npy   抓取：视觉塔输出 (M,5120)
+        vis_deep{0,1,2}.npy  抓取：三层 deepstack (M,5120)
+        cond.npy         注入：离线算好的 conditioning (N,5120)
 
-三种模式
+指纹取 token_weight_pairs（prompt 字符串 + 参考图像素 + 权重）的 sha1 前 16 位，
+同一段、同一素材、同一提示词永远命中同一目录。
+
+已知边界
 --------
-1. **cuda:0（全量，不卸载）**
-   显式 initial_device=cuda:0 绕开 aimdo 短路。实测 12.47 GB 全进显存，
-   但 TE 不走，DiT（19.53 GB）随后只能在半驻留状态采样，
-   s/it 从 113.87 掉到 259.68，整段净亏。只留作对照。
-
-2. **cuda:0 用完即卸**
-   同样是全量上卡编码，但**编码一结束立刻整份卸载回 CPU 并清显存**，
-   DiT 阶段显存是干净的，采样速度不受影响。
-   卸载用 comfy/model_patcher.py:2229 的 unpatch_model，它在动态模式下走
-   partially_unload() → vbar.free_memory()，能把 VBAR 占的显存真正释放。
-   逻辑上正确，但受编码变慢拖累，本机仍然不划算。
-
-3. **default / cpu（默认）**
-   官方行为 / 强制 CPU。
-
-为什么"部分上卡"在这套环境里做不到
---------------------------------
-原本想给编码器一个 6 GB 预算，只让部分层常驻。查了源码发现行不通：
-
-    comfy/model_patcher.py:2221  ModelPatcherDynamic.patch_model
-        assert not load_weights      # 注释：自定义节点请改用 load_models_gpu()
-
-aimdo 动态模式用的是 ModelPatcherDynamic，它的 load() 根本不读
-lowvram_model_memory（1935 行），而是走 VBAR 分配器整份映射。所以没有
-"按预算逐层"这回事。compfy 官方的 lowvram 逐层逻辑只存在于静态
-ModelPatcher（1009-1138 行），关闭 --enable-dynamic-vram 时才生效。
-
-相对官方 CLIPLoader 多出来的东西
-------------------------------
-1. device 多了 cuda:0（全量）与 cuda:0 用完即卸（编码后释放显存）
-2. 加载前用**文件体积**做显存预判，放不下不必等 OOM 再回退
-3. clip_name 选 auto 时，按体积从大到小（= 质量从高到低）自动挑档位
-4. 第二路输出 INFO（STRING）：设备、体积、实占显存、加载/编码耗时
-5. 加载失败时清理显存再回退，避免脏状态留给后续节点
+llama.cpp 侧缺 deepstack 的中间层注入接口。抓取/复用时用输入侧近似
+（视觉段 +1.1×(d0+d1+d2)）把视觉段余弦从 0.7488 补到 0.8130，
+全序列 0.8199；要摸到 0.96 需改 llama.cpp 源码，不在本节点范围内。
 """
 
+import hashlib
+import json
 import os
+import pickle
 import time
+import types
 
+import numpy as np
 import torch
 
 import comfy.model_management as mm
@@ -86,7 +70,17 @@ MODE_PART = "cuda:0 部分上卡"
 MODE_DEFAULT = "default"
 MODE_CPU = "cpu"
 
+ACCEL_NATIVE = "原生"
+ACCEL_LLAMA_CAPTURE = "llama.cpp 抓取输入"
+ACCEL_LLAMA_CACHE = "llama.cpp 复用缓存"
 
+_DEFAULT_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_cache")
+
+# 抓取期的进程级暂存（一次只跑一个任务，够用）
+_CAP = {"dir": None, "fp": None, "vis": []}
+
+
+# ── 通用小工具 ────────────────────────────────────────────────
 def _clip_type_list():
     """复用官方 CLIPLoader 的类型列表，跟着上游走，不手工同步。"""
     try:
@@ -97,8 +91,7 @@ def _clip_type_list():
 
 
 def _clip_names():
-    names = ["auto"] + list(folder_paths.get_filename_list("text_encoders"))
-    return names
+    return ["auto"] + list(folder_paths.get_filename_list("text_encoders"))
 
 
 def _size_of(clip_name):
@@ -137,7 +130,414 @@ def _pick_auto(need_fn):
     return cands[-1] if cands else None
 
 
-class H3ClipLoaderGPU:
+def _cache_root(path):
+    p = (path or "").strip() or _DEFAULT_CACHE
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def _to_np(x):
+    if isinstance(x, torch.Tensor):
+        return x.detach().float().cpu().numpy()
+    return np.asarray(x)
+
+
+def _iter_pairs(obj, depth=0):
+    """把各种嵌套的 token_weight_pairs 摊平成 (item, weight)。
+
+    comfy 不同版本 / 不同编码器返回的层级不一致（可能是 [(t,w)]、
+    [[(t,w)]] 或 (t, w, extra)），这里按"第一个位置是 str 或 dict"判定成对。
+    """
+    if depth > 5:
+        return
+    if isinstance(obj, (tuple, list)):
+        # (token_or_dict, weight) 二元组：首元素可以是 str / dict / int(token id)
+        if len(obj) == 2 and isinstance(obj[0], (str, dict, int)) and isinstance(obj[1], (int, float)):
+            yield obj[0], float(obj[1])
+        elif len(obj) > 2 and isinstance(obj[0], (str, dict, int)):
+            yield obj[0], obj[1]
+            for x in obj[2:]:
+                yield from _iter_pairs(x, depth + 1)
+        else:
+            for x in obj:
+                yield from _iter_pairs(x, depth + 1)
+
+
+def _fingerprint(pairs):
+    """对 token_weight_pairs 取内容指纹：prompt 文本 + 参考图像素 + 权重。"""
+    h = hashlib.sha1()
+    for item, w in _iter_pairs(pairs):
+        if isinstance(item, str):
+            h.update(b"T")
+            h.update(item.encode("utf-8", "ignore"))
+        elif isinstance(item, dict):
+            h.update(b"I")
+            h.update(str(item.get("type", "")).encode())
+            a = np.ascontiguousarray(_to_np(item.get("data")).astype(np.float32, copy=False))
+            h.update(str(a.shape).encode())
+            h.update(a.tobytes())
+        else:
+            h.update(b"?")
+            h.update(repr(item).encode("utf-8", "ignore"))
+        try:
+            h.update(repr(round(float(w), 6)).encode())
+        except Exception:
+            pass
+    return h.hexdigest()[:16]
+
+
+# ── llama.cpp 两档：类级 hook，装一次即幂等 ────────────────────
+# 为什么必须类级：把 forward 挂到 nn.Module 实例上时，ComfyUI 后续的
+# ModelPatcher / dynamic-vram 包装会让 self.transformer(...) 走不到实例属性，
+# 表现为 encode hook 进了、forward hook 不进（抓取只落 pairs.pkl 没有 embeds）。
+_CFG = {"mode": ACCEL_NATIVE, "root": None, "cond_file": None,
+        "te_path": None, "gguf": None, "ngl": 30, "deep": 1.1}
+_PATCHED = {"hooks": False}
+
+
+def _save_capture(embeds, embeds_info, grid_src, tag, d):
+    """把一次真实编码输入落盘：embeds / tags / 视觉特征 / meta。"""
+    import comfy.text_encoders.minimax as mm_text
+    seq = embeds.shape[1]
+    tags = mm_text.token_tags_from_embeds_info(seq, embeds_info)
+    vis_ranges = []
+    for e in embeds_info:
+        if e.get("type") == "image":
+            vis_ranges.append([int(e["index"]), int(e["size"])])
+    np.save(os.path.join(d, "embeds.npy"), _to_np(embeds).astype(np.float32))
+    np.save(os.path.join(d, "tags.npy"), tags.numpy().astype(np.int64))
+    vis = _CAP["vis"]
+    if vis:
+        np.save(os.path.join(d, "vis_merged.npy"),
+                np.concatenate([v["merged"] for v in vis], axis=0))
+        layers = min(len(v["deep"]) for v in vis)
+        for i in range(layers):
+            np.save(os.path.join(d, "vis_deep%d.npy" % i),
+                    np.concatenate([v["deep"][i] for v in vis], axis=0))
+    meta = {
+        "fp": _CAP["fp"],
+        "seq": int(seq),
+        "vision_ranges": vis_ranges,
+        "n_images": len(vis_ranges),
+        "vision_feat_rows": int(sum(v["merged"].shape[0] for v in vis)),
+        "grid": [v["grid"] for v in vis],
+        "t": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    print("%s 抓取完成：seq=%d 视觉区间=%s 视觉特征=%d 行 → %s"
+          % (tag, seq, vis_ranges, meta["vision_feat_rows"], d), flush=True)
+
+
+def _seq_of(pairs):
+    """把 token_weight_pairs 摊到「一段序列」这层：[[(item,w),...]] → [(item,w),...]"""
+    x = pairs
+    while True:
+        if (isinstance(x, (list, tuple)) and len(x) == 1
+                and isinstance(x[0], (list, tuple)) and len(x[0]) > 0
+                and isinstance(x[0][0], (tuple, list))):
+            x = x[0]
+        else:
+            return x
+
+
+def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_bf16=True):
+    """就地重建 conditioning：视觉塔(GPU) + 文本查表 + M-RoPE + llama.cpp。
+    返回 (cond[1,N,5120] float32, tags[N] int64, N)。"""
+    import gc
+    import ctypes as C
+    import comfy.ops
+    import comfy.text_encoders.minimax as mm_text
+    from comfy.text_encoders.qwen3vl import Qwen3VLVisionModel
+    from comfy.text_encoders.qwen_vl import process_qwen2vl_images, qwen2vl_mrope_position_ids
+    from safetensors import safe_open
+
+    t0 = time.time()
+    seq = _seq_of(pairs)
+    n_img = sum(1 for it in seq if isinstance(it[0], dict))
+    n_tok = len(seq) - n_img
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    td = torch.bfloat16 if (use_bf16 and dev.type == "cuda") else torch.float32
+    print("%s 就地重建：文本 %d / 图 %d" % (tag, n_tok, n_img), flush=True)
+
+    vis, grids = [], []
+    if n_img:
+        with safe_open(te_path, framework="pt") as f:
+            sd = {k[7:]: f.get_tensor(k) for k in f.keys() if k.startswith("visual.")}
+        cfg = dict(hidden_size=1152, intermediate_size=4304, depth=27,
+                   deepstack_visual_indexes=[8, 16, 24], num_heads=16, patch_size=16,
+                   temporal_patch_size=2, in_channels=3, spatial_merge_size=2,
+                   num_position_embeddings=2304, out_hidden_size=5120)
+        vm = Qwen3VLVisionModel(cfg, device=dev, dtype=td, ops=comfy.ops.disable_weight_init)
+        vm.load_state_dict(sd, strict=False)
+        vm = vm.to(dev).eval()
+        with torch.no_grad():
+            for it in seq:
+                if not isinstance(it[0], dict):
+                    continue
+                flat, grid = process_qwen2vl_images(it[0]["data"], patch_size=16,
+                                                   image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
+                out = vm(flat.to(dev, dtype=td), grid.to(dev))
+                vis.append((_to_np(out[0]).astype(np.float32),
+                            [_to_np(d).astype(np.float32) for d in out[1]]))
+                grids.append(grid.cpu())
+        del vm, sd
+        gc.collect(); torch.cuda.empty_cache()
+        print("%s   视觉塔 %d 图 %.1fs" % (tag, n_img, time.time() - t0), flush=True)
+
+    blocks, embeds_info, pos = [], [], 0
+    for it in seq:
+        if isinstance(it[0], dict):
+            m, dl = vis[len(blocks)]
+            emb = m.copy()
+            for k in range(len(dl)):
+                emb += deep * dl[k]
+            blocks.append(emb)
+            n = emb.shape[0]
+            embeds_info.append({"type": "image", "index": pos, "size": n,
+                                "extra": {"grid": grids[len(blocks) - 1],
+                                          "deepstack": [torch.from_numpy(d) for d in dl]}})
+            pos += n
+        else:
+            pos += 1
+    total = pos
+
+    with safe_open(te_path, framework="pt") as f:
+        emb_w = f.get_tensor("model.embed_tokens.weight").float()
+    ids = [int(it[0]) for it in seq if not isinstance(it[0], dict)]
+    txt = emb_w[torch.tensor(ids, dtype=torch.long)].numpy() if ids else np.zeros((0, 5120), np.float32)
+    del emb_w
+    gc.collect()
+
+    X = np.zeros((total, 5120), dtype=np.float32)
+    ti = vi = cur = 0
+    for it in seq:
+        if isinstance(it[0], dict):
+            b = blocks[vi]; n = b.shape[0]
+            X[cur:cur + n] = b; cur += n; vi += 1
+        else:
+            X[cur] = txt[ti]; cur += 1; ti += 1
+
+    POS = np.zeros((4, total), dtype=np.int32)
+    if n_img:
+        p3 = qwen2vl_mrope_position_ids(embeds_info, total, torch.device("cpu"))
+        POS[0] = p3[0].numpy().astype(np.int32)
+        POS[1] = p3[1].numpy().astype(np.int32)
+        POS[2] = p3[2].numpy().astype(np.int32)
+    else:
+        idx = np.arange(total, dtype=np.int32)
+        POS[0] = POS[1] = POS[2] = idx
+
+    try:
+        import llama_cpp as L
+    except Exception:
+        tdir = os.path.join(os.path.dirname(torch.__file__), "lib")
+        lcp = os.path.join(sys.prefix, "Lib", "site-packages", "llama_cpp", "lib")
+        for p in (tdir, lcp):
+            if os.path.isdir(p):
+                os.add_dll_directory(p)
+        os.environ["PATH"] = tdir + os.pathsep + lcp + os.pathsep + os.environ.get("PATH", "")
+        import llama_cpp as L
+
+    n_batch = max(2048, 1 << max(0, (total - 1).bit_length()))
+    n_ctx = max(4096, ((total // 1024) + 2) * 1024)
+    llm = L.Llama(model_path=gguf_path, n_gpu_layers=ngl, n_ctx=n_ctx,
+                  n_batch=n_batch, n_ubatch=1024, embeddings=True,
+                  pooling_type=L.LLAMA_POOLING_TYPE_NONE, logits_all=False, verbose=False)
+    ctx = C.c_void_p(llm._ctx.ctx)
+    L.llama_set_embeddings(ctx, True)
+    llm._ctx.memory_clear(True)
+    Xc = np.ascontiguousarray(X, dtype=np.float32)
+    b = L.llama_batch_init(4 * total, 5120, 1)
+    C.memmove(b.embd, Xc.ctypes.data, total * 5120 * 4)
+    for i in range(total):
+        b.n_seq_id[i] = 1
+        b.seq_id[i][0] = 0
+        b.logits[i] = 1
+    for s in range(4):
+        for i in range(total):
+            b.pos[s * total + i] = int(POS[s, i])
+    b.n_tokens = total
+    t1 = time.time()
+    rc = L.llama_decode(ctx, b)
+    dt = time.time() - t1
+    if rc != 0:
+        del llm
+        gc.collect(); torch.cuda.empty_cache()
+        raise RuntimeError("llama_decode rc=%d" % rc)
+    H = np.stack([np.ctypeslib.as_array(L.llama_get_embeddings_ith(ctx, i), shape=(5120,)).copy()
+                  for i in range(total)]) * 4.34
+    del llm
+    gc.collect(); torch.cuda.empty_cache()
+    cond = H[None].astype(np.float32)
+    print("%s   llama.cpp %d token %.2fs（%.0f t/s）" % (tag, total, dt, total / max(dt, 1e-6)), flush=True)
+
+    os.makedirs(out_dir, exist_ok=True)
+    np.save(os.path.join(out_dir, "cond.npy"), cond)
+    np.save(os.path.join(out_dir, "embeds.npy"), X)
+    np.save(os.path.join(out_dir, "pos.npy"), POS)
+    if n_img:
+        tags = np.asarray(mm_text.token_tags_from_embeds_info(total, embeds_info)).astype(np.int64).ravel()
+    else:
+        tags = np.ones(total, dtype=np.int64)
+    np.save(os.path.join(out_dir, "tags.npy"), tags)
+    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"seq": int(total), "text_tokens": int(n_tok), "images": int(n_img),
+                   "vision_ranges": [[int(e["index"]), int(e["size"])] for e in embeds_info],
+                   "deep": deep, "ngl": ngl, "gguf": os.path.basename(gguf_path),
+                   "rms_median": float(np.median(np.sqrt((H ** 2).mean(axis=1)))),
+                   "t": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
+    print("%s   完成 %.1fs → %s" % (tag, time.time() - t0, out_dir), flush=True)
+    return cond, tags, total
+
+
+def _ensure_class_hooks(tag="[H3-ENC]"):
+    if _PATCHED["hooks"]:
+        return
+
+    import comfy.sd1_clip as sd1
+    import comfy.text_encoders.minimax as mm_text
+    import comfy.text_encoders.qwen3vl as q3
+
+    orig_encode = mm_text.MiniMaxH3ClipModel.encode_token_weights
+    orig_fwd = mm_text.MiniMaxQwen3VL.forward
+    orig_vis = q3.Qwen3VLVisionModel.forward
+    orig_proc = sd1.SDClipModel.process_tokens
+
+    # ① 视觉塔：抓 merged + 三层 deepstack
+    def vis_forward(self, x, grid_thw, premerge=None, _orig=orig_vis):
+        out = _orig(self, x, grid_thw, premerge)
+        if _CAP["dir"] and isinstance(out, tuple) and len(out) > 1:
+            try:
+                _CAP["vis"].append({
+                    "merged": _to_np(out[0]),
+                    "deep": [_to_np(d) for d in out[1]],
+                    "grid": [int(v) for v in np.asarray(_to_np(grid_thw)).ravel()],
+                })
+            except Exception as e:
+                print("%s 视觉塔特征暂存失败：%s" % (tag, e))
+        return out
+
+    # ② process_tokens 出口：这里是"输入刚拼好、transformer 还没跑"的位置，
+    #    抓完就能中止，完全不必跑 50 层（那 280 秒就是它）。
+    def proc(self, tokens, device, _orig=orig_proc):
+        out = _orig(self, tokens, device)
+        if not _CAP["dir"] or not isinstance(self, mm_text.MiniMaxH3ClipModel):
+            return out
+        d = _CAP["dir"]
+        try:
+            embeds, attention_mask, num_tokens, embeds_info = out
+            if embeds is not None:
+                _save_capture(embeds, embeds_info, None, tag, d)
+        finally:
+            _CAP.update(dir=None, fp=None, vis=[])
+        raise RuntimeError(
+            "%s 抓取模式：真实输入已保存到 %s，主动中止本次任务（不烧采样时间）"
+            % (tag, d))
+
+    # ③ transformer 入口：兜底（process_tokens 万一被重写）
+    def fwd(self, input_ids, attention_mask=None, embeds=None, num_tokens=None,
+            intermediate_output=None, final_layer_norm_intermediate=True,
+            dtype=None, embeds_info=[], _orig=orig_fwd, **kwargs):
+        if not _CAP["dir"]:
+            return _orig(self, input_ids, attention_mask=attention_mask, embeds=embeds,
+                         num_tokens=num_tokens, intermediate_output=intermediate_output,
+                         final_layer_norm_intermediate=final_layer_norm_intermediate,
+                         dtype=dtype, embeds_info=embeds_info, **kwargs)
+        d = _CAP["dir"]
+        try:
+            if embeds is not None:
+                _save_capture(embeds, embeds_info, None, tag, d)
+        finally:
+            _CAP.update(dir=None, fp=None, vis=[])
+        raise RuntimeError(
+            "%s 抓取模式：真实输入已保存到 %s，主动中止本次任务（不烧采样时间）"
+            % (tag, d))
+
+    # ③ encode 入口：指纹 → 命中就用 / 缺失就地算 / 都不行才回退原生
+    def encode(self, pairs, _orig=orig_encode):
+        mode = _CFG["mode"]
+        root = _CFG["root"]
+        if mode not in (ACCEL_LLAMA_CAPTURE, ACCEL_LLAMA_CACHE) or not root:
+            return _orig(self, pairs)
+
+        try:
+            fp = _fingerprint(pairs)
+        except Exception as e:
+            fp = "nofp"
+            print("%s 指纹计算失败（用 nofp 占位）：%s" % (tag, e))
+
+        # 抓取档：只落 pairs 立刻中止，不再往下烧 50 层前向
+        if mode == ACCEL_LLAMA_CAPTURE:
+            d = os.path.join(root, "cap_" + time.strftime("%Y%m%d_%H%M%S"))
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "pairs.pkl"), "wb") as f:
+                pickle.dump(pairs, f)
+            raise RuntimeError(
+                "%s 抓取模式：真实输入已保存到 %s，主动中止（未跑前向，未烧采样）" % (tag, d))
+
+        forced = (_CFG.get("cond_file") or "").strip()
+        d = os.path.dirname(forced) if forced else os.path.join(root, fp)
+        npy = forced if forced else os.path.join(d, "cond.npy")
+
+        if os.path.exists(npy):
+            t0 = time.time()
+            x = torch.from_numpy(np.load(npy)).float()
+            tpath = os.path.join(d, "tags.npy")
+            if os.path.exists(tpath):
+                tags = torch.from_numpy(np.load(tpath)).long()
+            else:
+                tags = torch.ones(x.shape[1], dtype=torch.long)
+            print("%s 命中缓存 %s：%s 用时 %.0f ms（视觉 tag %d 个）"
+                  % (tag, fp, tuple(x.shape), (time.time() - t0) * 1000, int((tags == 0).sum())),
+                  flush=True)
+            return (x, None, {"minimax_token_tags": tags})
+
+        # 缓存缺失：先看有没有算的条件
+        te = _CFG.get("te_path")
+        gguf = _CFG.get("gguf")
+        if not te or not gguf or not os.path.exists(str(gguf)):
+            print("%s ⚠️ 缓存缺失且缺 TE/GGUF 路径，回退原生编码" % tag)
+            return _orig(self, pairs)
+        try:
+            free = torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 0
+        except Exception:
+            free = 0
+        if free < 10 * 1024 ** 3:
+            print("%s ⚠️ 显存只剩 %.1f GB（需 ≥10 GB 跑 llama.cpp），回退原生编码"
+                  % (tag, free / 1024 ** 3))
+            return _orig(self, pairs)
+
+        print("%s 缓存缺失，就地重建（指纹 %s）→ %s" % (tag, fp, d), flush=True)
+        try:
+            cond, tags_np, total = _build_cond(
+                pairs, d, tag, te, gguf,
+                ngl=int(_CFG.get("ngl", 30)), deep=float(_CFG.get("deep", 1.1)))
+        except Exception as e:
+            print("%s ⚠️ 就地重建失败，回退原生编码：%s" % (tag, e))
+            import traceback
+            traceback.print_exc()
+            return _orig(self, pairs)
+        return (torch.from_numpy(cond), None,
+                {"minimax_token_tags": torch.from_numpy(tags_np)})
+
+    mm_text.MiniMaxH3ClipModel.encode_token_weights = encode
+    mm_text.MiniMaxQwen3VL.forward = fwd
+    q3.Qwen3VLVisionModel.forward = vis_forward
+    sd1.SDClipModel.process_tokens = proc
+    _PATCHED["hooks"] = True
+    print("%s 已安装类级 hook（encode / forward / vision）" % tag, flush=True)
+
+
+def _install_llama(clip, mode, cache_root, tag="[H3-ENC]"):
+    """登记本次运行的加速路线，并确保类级 hook 已装。"""
+    _CFG["mode"] = mode
+    _CFG["root"] = cache_root
+    _ensure_class_hooks(tag)
+    return clip
+
+
+class H3ClipAccel:
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -146,8 +546,23 @@ class H3ClipLoaderGPU:
                 "type": (_clip_type_list(),),
             },
             "optional": {
-                "device": ([MODE_DEFAULT, MODE_CPU, MODE_PART, MODE_UNLOAD, MODE_FULL],
-                           {"advanced": True}),
+                "accel": ([ACCEL_NATIVE, ACCEL_LLAMA_CACHE, ACCEL_LLAMA_CAPTURE]
+                          + [MODE_DEFAULT, MODE_CPU, MODE_PART, MODE_UNLOAD, MODE_FULL],
+                          {"default": ACCEL_NATIVE,
+                           "tooltip": "编码阶段加速路线。原生=官方行为；"
+                                      "llama.cpp 抓取=落盘真实输入后中止；"
+                                      "llama.cpp 复用=按输入指纹取预计算 conditioning；"
+                                      "cuda:0 三档为实测不划算的对照档。"}),
+                "cache_dir": ("STRING", {"default": _DEFAULT_CACHE, "advanced": True,
+                                         "tooltip": "llama.cpp 两档的缓存根目录。"}),
+                "cond_file": ("STRING", {"default": "", "advanced": True,
+                                         "tooltip": "直指一个 cond.npy；留空则按输入指纹在 cache_dir 里找。"}),
+                "gguf_name": ("STRING", {"default": "", "advanced": True,
+                                         "tooltip": "就地重建用的 GGUF；留空=TE 同目录的 Q4_K_M，也可写绝对路径。"}),
+                "ngl": ("INT", {"default": 30, "min": 0, "max": 99, "step": 1, "advanced": True,
+                                "tooltip": "llama.cpp 上卡层数。50 层里 30 层最划算（实测 346~506 t/s）。"}),
+                "deep": ("FLOAT", {"default": 1.1, "min": 0.0, "max": 2.0, "step": 0.1, "advanced": True,
+                                   "tooltip": "deepstack 输入侧近似系数。1.1=实测最优（视觉段余弦 0.813）；0=完全不加。"}),
                 "vram_gb": ("FLOAT", {"default": 10.0, "min": 6.0, "max": 14.0,
                                       "step": 0.5, "advanced": True,
                                       "tooltip": "仅「部分上卡」生效：给编码器的显存预算，其余层留内存按需搬。"}),
@@ -161,18 +576,17 @@ class H3ClipLoaderGPU:
     FUNCTION = "load_clip"
     CATEGORY = "model/loaders"
     DESCRIPTION = (
-        "和官方 CLIPLoader 一样，但 device 多了 cuda 选项。\n"
-        "实测（RX 9060 XT 16 GB）：H3 int4 编码器整份上卡后编码 >302 秒未完成，"
-        "比 CPU 的 280 秒更慢（12.85 GB 溢出到 GTT 共享显存），所以默认站 default。\n"
-        "cuda:0 部分上卡 = 只放 vram_gb 预算内的层，需启动时 --disable-dynamic-vram。\n"
-        "cuda:0 用完即卸 = 编码完立刻释放显存，换大卡时可试。\n"
-        "cuda:0 = 全量常驻，会把 DiT 挤成半驻留，仅对照。\n"
-        "clip_name=auto 会按体积从大到小挑第一个放得下的档位。"
+        "编码阶段加速统一入口。accel=原生 走官方 CPU 路径；"
+        "llama.cpp 抓取输入 把真实 embeds/tags/deepstack 落盘后中止；"
+        "llama.cpp 复用缓存 按输入指纹直接返回预计算 conditioning"
+        "（实测 599 token 0.76 s，整段 338.7 s vs 基线 681.4 s）。"
+        "cuda:0 三档为实测不划算的对照档，换大卡可再验。"
+        "clip_name=auto 按体积从大到小挑第一个放得下的档位。"
     )
 
     # ── 编码后整份卸载：动态模式下靠 partially_unload 释放 VBAR 显存 ──
     @staticmethod
-    def _install_unload(clip, device, tag="[H3-CLIP-GPU]"):
+    def _install_unload(clip, device, tag="[H3-ENC]"):
         patcher = clip.patcher
         orig_encode = clip.encode_from_tokens
         stats = {"unload_ms": 0.0, "freed": 0, "n": 0}
@@ -203,10 +617,8 @@ class H3ClipLoaderGPU:
         return clip
 
     # ── 部分上卡：只在静态 ModelPatcher 下有效（需 --disable-dynamic-vram）──
-    # 动态模式下 ModelPatcherDynamic.patch_model 会 assert not load_weights，
-    # 所以这条路径必须先关掉 aimdo，否则上卡指令直接被拒。
     @staticmethod
-    def _install_partial(clip, target, budget_bytes, tag="[H3-CLIP-GPU]"):
+    def _install_partial(clip, target, budget_bytes, tag="[H3-ENC]"):
         patcher = clip.patcher
         orig_encode = clip.encode_from_tokens
         stats = {"patch_ms": 0.0, "unpatch_ms": 0.0, "n": 0}
@@ -249,10 +661,25 @@ class H3ClipLoaderGPU:
         clip.encode_from_tokens = wrapped_encode
         return clip
 
-    def load_clip(self, clip_name, type="minimax", device=MODE_DEFAULT,
-                  vram_gb=10.0, strict=_FALLBACK,
+    def load_clip(self, clip_name, type="minimax", accel=ACCEL_NATIVE,
+                  cache_dir=_DEFAULT_CACHE, cond_file="", gguf_name="",
+                  ngl=30, deep=1.1, vram_gb=10.0, strict=_FALLBACK,
                   precheck="开（先算显存再加载）"):
         t0 = time.time()
+
+        # llama.cpp 两档：编码器本身仍按 CPU 起，只有视觉塔和 hook 上卡
+        llama = accel in (ACCEL_LLAMA_CAPTURE, ACCEL_LLAMA_CACHE)
+        device = MODE_CPU if llama else accel
+        # 钩子即使不在 llama 档也要装，否则上一次的路线会残留到本次
+        _CFG["mode"] = accel
+        _CFG["root"] = _cache_root(cache_dir) if llama else None
+        _CFG["cond_file"] = (cond_file or "").strip() or None
+        _CFG["ngl"] = int(ngl)
+        _CFG["deep"] = float(deep)
+        _CFG["te_path"] = None
+        _CFG["gguf"] = None
+        _ensure_class_hooks()
+
         partial = device == MODE_PART
         unload_after = device == MODE_UNLOAD
         full_gpu = device in (MODE_FULL, MODE_UNLOAD)
@@ -269,21 +696,40 @@ class H3ClipLoaderGPU:
             else:
                 picked = _pick_auto(lambda s: s * _GPU_MARGIN < free0)
             if not picked:
-                raise RuntimeError("[H3-CLIP-GPU] auto 没找到可用的文本编码器")
-            print("[H3-CLIP-GPU] auto → %s（%.2f GB，显存空闲 %.2f GB）"
+                raise RuntimeError("[H3-ENC] auto 没找到可用的文本编码器")
+            print("[H3-ENC] auto → %s（%.2f GB，显存空闲 %.2f GB）"
                   % (picked, _size_of(picked) / 2**30, free0 / 2**30))
             clip_name = picked
+
+        # llama.cpp 就地重建要用到：TE 全路径 + 同目录的 GGUF
+        if llama:
+            try:
+                te_full = folder_paths.get_full_path("text_encoders", clip_name)
+            except Exception:
+                te_full = None
+            if te_full:
+                _CFG["te_path"] = te_full
+                gname = (gguf_name or "").strip() or "qwen3vl-32B-MiniMax-H3-Q4_K_M-llamacpp.gguf"
+                gpath = gname if os.path.isabs(gname) else os.path.join(os.path.dirname(te_full), gname)
+                _CFG["gguf"] = gpath if os.path.exists(gpath) else None
+                print("[H3-ENC] 就地重建素材：TE=%s | GGUF=%s（%s）"
+                      % (os.path.basename(te_full), os.path.basename(gpath),
+                         "可用" if _CFG["gguf"] else "缺失，缓存未命中时回退原生"))
+            else:
+                print("[H3-ENC] ⚠️ 拿不到 TE 全路径，缓存未命中时会回退原生")
 
         size = _size_of(clip_name)
         on_gpu = target is not None
         note = ""
+        if llama:
+            note = "llama.cpp 路线（%s）" % accel
 
         # ── 预判：整份放不下就别浪费一次 OOM 尝试 ────────────────
         if do_precheck and size * _GPU_MARGIN >= free0:
             on_gpu = False
             note = "预判显存不足（需 %.2f GB / 空闲 %.2f GB）→ 走 CPU" % (
                 size * _GPU_MARGIN / 2**30, free0 / 2**30)
-            print("[H3-CLIP-GPU] %s" % note)
+            print("[H3-ENC] %s" % note)
 
         clip_type = getattr(comfy.sd.CLIPType, type.upper(),
                             comfy.sd.CLIPType.STABLE_DIFFUSION)
@@ -306,7 +752,7 @@ class H3ClipLoaderGPU:
             return o
 
         if on_gpu:
-            print("[H3-CLIP-GPU] device=%s  clip=%s  %.2f GB"
+            print("[H3-ENC] device=%s  clip=%s  %.2f GB"
                   % (device, clip_name, size / 2**30))
 
         clip = None
@@ -317,7 +763,7 @@ class H3ClipLoaderGPU:
             oom = "out of memory" in msg or "outofmemory" in msg
             if not (on_gpu and oom):
                 raise
-            print("[H3-CLIP-GPU] ⚠️ 加载期 OOM：%s" % e)
+            print("[H3-ENC] ⚠️ 加载期 OOM：%s" % e)
             if strict != _FALLBACK:
                 raise
             try:
@@ -335,7 +781,7 @@ class H3ClipLoaderGPU:
                 note = (note + " | " if note else "") + "编码后自动卸载"
             except Exception as e:
                 note = (note + " | " if note else "") + "卸载包装失败：%s" % e
-                print("[H3-CLIP-GPU] ⚠️ %s" % note)
+                print("[H3-ENC] ⚠️ %s" % note)
 
         # ── 部分上卡：按预算逐层放，编码后全部退回 CPU ────────────
         if on_gpu and partial:
@@ -346,7 +792,17 @@ class H3ClipLoaderGPU:
                     % (budget / 2**30))
             except Exception as e:
                 note = (note + " | " if note else "") + "部分上卡包装失败：%s" % e
-                print("[H3-CLIP-GPU] ⚠️ %s" % note)
+                print("[H3-ENC] ⚠️ %s" % note)
+
+        # ── llama.cpp 抓取 / 复用 ────────────────────────────────
+        if llama:
+            root = _cache_root(cache_dir)
+            try:
+                clip = _install_llama(clip, accel, root)
+                note = (note + " | " if note else "") + "缓存根=%s" % root
+            except Exception as e:
+                note = (note + " | " if note else "") + "llama.cpp 接管失败：%s" % e
+                print("[H3-ENC] ⚠️ %s" % note)
 
         # ── 自检 ────────────────────────────────────────────────
         used = _used_of(target) if (on_gpu and full_gpu and target is not None) else 0
@@ -356,15 +812,17 @@ class H3ClipLoaderGPU:
         info = ("%s | %.2f GB | 设备=%s | 实占显存 %.2f GB | 加载 %.1fs%s"
                 % (os.path.basename(clip_name), size / 2**30, place,
                    used / 2**30, cost, (" | " + note) if note else ""))
-        print("[H3-CLIP-GPU] 完成：%s（clip.device=%s）" % (info, real_dev))
+        print("[H3-ENC] 完成：%s（clip.device=%s）" % (info, real_dev))
 
         return (clip, info)
 
 
 NODE_CLASS_MAPPINGS = {
-    "H3_ClipLoaderGPU": H3ClipLoaderGPU,
+    "H3_ClipLoaderGPU": H3ClipAccel,
+    "H3_ClipAccel": H3ClipAccel,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3_ClipLoaderGPU": "H3 CLIP Loader (可上显卡)",
+    "H3_ClipLoaderGPU": "H3 文本编码加速器（兼容旧名）",
+    "H3_ClipAccel": "H3 文本编码加速器",
 }

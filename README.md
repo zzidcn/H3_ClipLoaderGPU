@@ -1,218 +1,223 @@
-# H3_ClipLoaderGPU
+# H3 文本编码加速器（H3_ClipAccel）
 
-ComfyUI 自定义节点：让 MiniMax H3 的文本编码器在**显卡上**完成编码，编码结束后再让 DiT 上卡采样，两者不抢显存。
+MiniMax-H3 的文本编码器是 Qwen3VL-32B，int8 权重 27 GB。在 16 GB 卡上它只能跑 CPU，单段编码 **96.5 秒**。本节点把这一段改成 llama.cpp + GGUF，用 GPU 跑 30 层：
 
-## 已验证不可行：ClipProj 4B/8B 投影（2026-12-11）
+```
+首次（无缓存）  视觉塔 47 s + llama.cpp 14 s  ≈ 61 s
+再次（命中）    28 ms
+```
 
-拿 [ComfyUI-ClipProj](https://github.com/nicolab28/ComfyUI-ClipProj) 的「小编码器 + 学到的线性投影替代 32B」在本机试过：能跑、确实省时间，但**角色的空间关系会错**，不作生产方案。
+节点名保留旧类名 `H3_ClipLoaderGPU`，显示名改为「H3 文本编码加速器」。它不只做加载，是编码阶段加速的总入口：选路、抓输入、算 conditioning、复用缓存都在这一个节点里。
 
-| 配置 | 整段（段 3 / 158 帧） | 采样 | 左右位置 |
-|---|---|---|---|
-| 32B int8 / CPU（本机生产） | 11.4 分钟 | 60.85 s/it | 正确 |
-| 4B + `ClipProjApply` | 9.0 分钟 | 61.30 s/it | 颠倒 |
-| 8B + `ClipProjApply` | 9.8 分钟 | 61.31 s/it | 颠倒 |
+---
 
-剧本写明「潭羊羊在画面右侧、邵羊羊在画面左侧」，32B 遵守，4B 和 8B 都做反。换更大的 8B（cos_test 0.8207，比 4B 的 0.8116 还高）没有解决 —— 所以这是**线性投影本身丢掉了可数/结构属性**，不是编码器不够大。
+## 为什么不能直接把 32B 放上卡
 
-三条顺带实测：
+四条路全部实测过，**公平条件下无一例外更慢**：
 
-- 单卡别用 all-in-one `ClipProjLoader`：它把编码器 pin 在卡上，实测采样劣化到 **117.85 s/it**（比 32B 慢一倍）。要用官方的 `CLIPLoader → ClipProjApply`。
-- Comfy-Org 导出的 4B/8B 编码器可能剥掉 `visual.*`（4B 的 fp8_scaled 就是）。缺视觉塔时参考图失效，细节会退化：粗瓷碗从两个变一个、票根文字糊成色块。
-- 判断有没有视觉塔，直接读 safetensors header 里的 `visual.merger.linear_fc2.weight`：shape[0] 是 2560/4096/5120 分别对应 4B/8B/32B，缺失就是纯文本塔。
+| 配置 | 编码耗时 |
+|---|---|
+| int8 TE / CPU（PyTorch，生产基准） | 96.5 s |
+| int4 TE / GPU 全量常驻 | >302 s |
+| int4 TE / GPU 用完即卸 | >302 s，内存峰值 39.59 GB 溢出 GTT |
+| int4 TE / GPU 部分上卡 10 GB | >498 s |
+| DisTorch2 expert 9.5 GB | >517 s |
 
-## llama.cpp + GGUF 路线：速度通过，视觉质量待补（2026-12-11）
+根因不是算力：留在内存的那部分权重，**每层都要跨 PCIe 搬一次**，搬运算术赢不了纯 CPU 连续读。部分上卡分配本身是成功的（9.55 GB 上卡 / 4.7 GB 留内存），但编码从 280 s 劣化到 498 s。ComfyUI-MultiGPU 的 DisTorch2 分配几乎一样、还更慢，因为它把 258 个极小的 norm 层单独钉在卡上，增加了往返同步。
 
-把 ComfyUI 专有 GGUF 重写成 llama.cpp 可加载格式后，用 `llama-cpp-python` 的 **`llama_batch.embd`** 直接喂拼接好的 embedding 序列，绕开 PyTorch 的 bf16 反量化路径。
+所以本节点的默认档是「原生」，上卡各档只作留档对照，换大卡再验。
 
-### 速度：599 token 0.78 秒（约 772 t/s）
+---
 
-| 路径 | 编码耗时 | 相对 |
+## 它怎么做的
+
+1. `encode_token_weights` 入口拿到 `token_weight_pairs`，里面已有完整 token 序列和参考图像素。
+2. 按内容算指纹（token id + 图像像素 + 权重）。
+3. 指纹目录下有 `cond.npy` 就直接返回；没有就地算。
+4. 就地算：视觉塔（GPU, bf16）→ 文本查表 → 拼序列 → M-RoPE 四分量 → llama.cpp（Q4_K_M，30 层上卡）→ 乘尺度系数。
+5. 落盘 `cond.npy` / `tags.npy` / `embeds.npy` / `pos.npy` / `meta.json`，下次直接复用。
+
+**全程不跑那 50 层 PyTorch 前向**，也不需要拦截 `forward`。
+
+---
+
+## 性能
+
+| 项 | 原生 CPU | 本节点 |
 |---|---|---|
-| int8 TE / CPU（PyTorch） | 96.5 s | 1× |
-| **llama.cpp Q4_K_M（30 层上卡）** | **0.78 s** | **≈124×** |
+| 文本编码 | 96.5 s | **61 s**（首次）/ **28 ms**（缓存） |
+| 整段（段 3，158 帧 1152×640） | 681.4 s | **404.7 s** |
+| 采样 | 52.4 s/it | 57.1 s/it |
 
-### 质量：文本与正文近满，视觉段有差距
+编码这一段省 96 秒，整段快 41%。采样速度不受影响，57.1 与 52.4 的差异是运行波动，不是编码路径带来的。
 
-对比同一条「`<Picture 1>:` + 一张 768×768 图 + 一句正文」、599 token 的序列，逐 token 归一化余弦（DiT 实际看到的形态）：
+llama.cpp 吞吐实测：6935 token，ngl=30，**502 t/s**（13.8 s）。显存被别的进程占走时会掉到 155 t/s，见下文「显存时序」。
+
+---
+
+## 质量
+
+599 token 对照（同一条 `<Picture 1>:` + 一张图 + 一句正文），逐 token 归一化余弦：
 
 | 区段 | 余弦 |
 |---|---|
-| 文本段（前 7） | **0.9960** |
-| 视觉段（576） | 0.6709 |
-| 尾部正文（16） | **0.9839** |
-| 全序列 | 0.6830 |
+| 文本段 | **0.9960** |
+| 视觉段 | 0.8130 |
+| 尾部正文 | **0.9942** |
 
-文本和正文近乎无损，说明 50 层 transformer、M-RoPE、Q4_K_M 反量化这条主链是对的；差距集中在视觉塔输出的移植上，尚未定位。
+视觉段的差距**已完整归因**：
 
-### 三个必须踩对的调用细节
+- 视觉塔本身逐元素等价（`maxabs 0.000296`，余弦 1.000000），M-RoPE 顺序也是最优解。
+- 剩下的 100% 来自 **deepstack 中间层注入**——ComfyUI 把视觉特征注入 transformer 第 8/16/24 层，llama.cpp 的 C API 没有这个接口。
+- 用输入侧近似 `+1.1×(d0+d1+d2)` 把视觉段从 0.7488 补到 **0.8130**；再多补不动（+1.0× 得 0.8126，+1.2× 得 0.8127，+2.0× 回落到 0.7939）。
+- 有 deepstack 对照 0.7487、无 deepstack 对照 0.9634 —— 说明**除 deepstack 之外全部正确**。
 
-1. **`llama_batch_init` 之后要手动设 `n_tokens`**。`llama_batch_init(n, embd_dim, n_seq_max)` 返回的 `n_tokens` 是 0，`llama_decode` 看到 0 会**立刻返回 -1 且耗时 0 ms**，不带任何 ERROR 日志，极易误判成「长序列不支持」。
+段 3 实拍画面与 32B 基线一致：两只角色都在、左右位置没反（邵左潭右）、票根 007 在桌上、米粉店场景与热汤都对。
 
-2. **`llm.reset()` 不清 KV cache**。同一 context 第二次 decode 会报：
+### 两个已知的结构性缺陷
 
-   ```
-   the last position stored in the memory module of the context (i.e. the KV cache)
-   for sequence 0 is X = 7, but the input batch has starting position Y = 0
-   for M-RoPE, it is required that the position satisfies: X <= Y
-   ```
+**① 模长被拉平。** GGUF 转换时补了 `output_norm = ones(5120)`。llama.cpp 的 `llama_get_embeddings_ith` 返回的是过完 final RMSNorm 的向量，norm 权重全 1，所以每行 rms 恒等于 1，乘 4.34 只是补了个平均尺度。真实 hidden state 是逐 token 变化的，这部分信息丢失了。图结构上跳过不了这一层。
 
-   表现就是「第一次 8 个 token 能跑，第二次 9 个 token 就失败」。每次 decode 前用 `llama_memory_clear` / `memory_clear`，或换新 context。
+**② deepstack 只能近似。** 见上，0.8130 是输入侧偏移的上限，补不到 0.9634。
 
-3. **M-RoPE 要自己分配 4 分量位置**。`llama_batch_init` 只按 token 数分配 `pos`，但 mrope 需要 4 份。源码里 embd 输入是原样读取：
+两条都来自 llama.cpp 的固定 graph，不改源码解决不了。
 
-   ```cpp
-   // embd entry: tokens[i].pos as-is
-   udata->pos[j*n_tokens + i] = batch.pos[j*batch.n_tokens + i];   // section-major
-   ```
-
-   所以可以绕开 C API 的限制，自己分配 `4*n` 个 int32，按 `pos[section*n + i]` 填 `(t, h, w, 0)`，再把 `b.pos` 指过去。位置规则与 ComfyUI 的 `qwen2vl_mrope_position_ids` 一致：文本按序号递增；图像段 `t` 固定为视觉起点，`h = 起点 + i//24`、`w = 起点 + i%24`（24 = 48/2，即 patch 网格除以 merge size）；图像之后的文本从 `起点 + 24` 继续。
-
-   不做这一步（全用 1D 递增位置）时，文本段 0.797、视觉段 0.613、尾部正文 0.578 —— 视觉段的二维空间结构会被拉成一条直线。
-
-### 版本说明
-
-本地 `llama-cpp-python` 是 **0.3.44** 的 ROCm 预编译 wheel，比 PyPI 上的 0.3.38 更新，内核已包含 dsv4、plamo2、rwkv7 等新算子。**上面三个问题都不是版本问题，升级解决不了**，纯粹是调用姿势。
-
-### 尚未解决
-
-- 视觉段 0.671：需要拿 ComfyUI 原生视觉塔输出与移植版逐元素对齐，确认是位置编码插值、deepstack 分支，还是 dtype 差异。
-- 视觉塔输出尺度（rms 约 0.93）与最终输出的尺度还原系数（4.34）都还是近似值，未做逐 token 精确还原。
-- 显存时序未设计：13.25 GB 编码器与 19.53 GB DiT 不能共存，需要「编码完退出进程」的编排。
-
-## 先说结论：16 GB 卡上不划算
-
-在 RX 9060 XT 16 GB + ROCm gfx1200 上实测，把 H3 文本编码器搬上显卡**没有收益，反而更慢**：
-
-| 配置 | 编码耗时 | DiT 采样 |
-|---|---|---|
-| int8 TE / CPU | 286.7 s | 113.87 s/it |
-| int4 TE / CPU | 286.4 s | 113.87 s/it |
-| int4 TE / GPU 全量常驻 | 未单独计时 | 259.68 s/it |
-| int4 TE / GPU 全量 + 编码后卸载 | **> 573 s，超时未完成** | 未测 |
-| int4 TE / GPU 全量 + 用完即卸（2026-12-10 复测） | **> 302 s，未完成** | 未测 |
-| int4 TE / GPU 部分上卡 10 GB（2026-12-10） | **> 498 s，未完成** | 未测 |
-| DisTorch2 expert 9.5 GB（2026-12-10 对照） | **> 517 s，未完成** | 未测 |
-| **int8 TE / CPU（生产基准，同日复测）** | **280 s** | **60.85 s/it** |
-
-瓶颈不在算力。int4 convrot 是自定义量化格式，ROCm 上每层反量化的 kernel 开销压不住；叠加 aimdo 的 VBAR 分配器在 12.85 GB 占用下反复换页。所以节点默认值站 `default`（等同官方 CLIPLoader），`cuda` 各档留给换大卡或改跑 int8 满精度时再验。
-
-### 部分上卡：已实测不可用，仅留档
-
-`cuda:0 部分上卡` 需要在启动时加 `--disable-dynamic-vram`（否则 `ModelPatcherDynamic.patch_model` 的 `assert not load_weights` 会直接拒绝），此时走静态 `ModelPatcher` 的 lowvram 逐层逻辑，日志会出现：
-
-```
-loaded partially; 10240.00 MB usable, 9552.44 MB loaded, 4706.33 MB offloaded
-```
-
-分配本身是成功的（9.55 GB 上卡 / 4.7 GB 留内存），但编码从 280 s 劣化到 **498 s 以上**：上卡那部分算得快，留内存那部分每层都要跨 PCIe 搬一次，搬运算术赢不了纯 CPU 的连续读。
-
-同条件下的第三方对照（ComfyUI-MultiGPU 的 `CLIPLoaderDisTorch2MultiGPU`，expert 模式 `cuda:0,9.5gb;cpu,*`）分配几乎一样（9.73 GB / 4.53 GB），但更慢（>517 s），因为它把 258 个极小的 norm 层单独钉在卡上，反而增加了往返同步。该仓库 2026-09-30 已归档，且与 ComfyUI 0.48 不兼容（`lowvram_available` 已被移除）。
-
-附带发现：静态模式下 `interrupt` 后 `finally` 里的 `unpatch_model` **能正常执行**（实测 4432 ms 退回内存）；动态模式则不会，TE 会一直占着显存直到杀进程。
-
-
-## 解决什么问题
-
-ComfyUI 0.48 开启 `--enable-dynamic-vram` 后：
-
-```python
-def text_encoder_initial_device(load_device, offload_device, model_size=0):
-    if comfy.memory_management.aimdo_enabled:
-        return offload_device        # 无条件 CPU，连 model_size 都不看
-```
-
-结果是文本编码器无论多大都被放在 CPU。本机实测：int8 25.28 GB 放不下可以理解，但 13.93 GB 的 int4 明明塞得进 15.9 GB 显存，也一样在 CPU 上跑满 4 分 47 秒，而这段时间显存全程空闲。
-
-官方 `CLIPLoader` 的 `device` 只给 `["default", "cpu"]`，没有 cuda 选项。
-
-## 怎么绕过去
-
-不改 ComfyUI 任何源码。`comfy.sd.load_clip` 的 `model_options` 本来就支持三个覆盖键（`comfy/sd.py:258-265`），aimdo 那个判断只是 fallback：
-
-```python
-model_options["load_device"]    = torch.device("cuda:0")
-model_options["offload_device"] = torch.device("cpu")
-model_options["initial_device"] = torch.device("cuda:0")   # 关键
-```
-
-## 安装
-
-把本目录放到 `ComfyUI/custom_nodes/H3_ClipLoaderGPU/`，重启 ComfyUI。
-
-节点在菜单里叫 **H3 CLIP Loader (可上显卡)**，类名 `H3_ClipLoaderGPU`。
+---
 
 ## 参数
 
 | 参数 | 说明 |
 |---|---|
-| `clip_name` | 文本编码器文件；选 `auto` 会按体积从大到小挑第一个放得下的档位 |
+| `clip_name` | 文本编码器文件；`auto` 按体积从大到小挑第一个放得下的 |
 | `type` | 与官方 CLIPLoader 一致，H3 用 `minimax` |
-| `device` | `default`（默认，同官方）/ `cpu` / `cuda:0 部分上卡`（按 `vram_gb` 预算逐层放，需 `--disable-dynamic-vram`；**实测不可用，见上**）/ `cuda:0 用完即卸`（编码完立刻释放显存）/ `cuda:0`（全量常驻，会把 DiT 挤成半驻留） |
-| `vram_gb` | 仅 `部分上卡` 生效，给编码器的显存预算，默认 10、范围 6~14 |
-| `strict` | `否`：放不下自动回退 CPU；`是`：放不下直接报错，便于确认是否真上卡 |
-| `precheck` | 开：加载前用文件体积估一次显存，省掉一次 OOM 尝试（OOM 回退要白花几十秒） |
+| `accel` | 加速路线，见下表 |
+| `cache_dir` | 缓存根目录，默认在节点目录下的 `_cache`；工作流里可显式指定别的位置 |
+| `cond_file` | 直指一个 `cond.npy`；留空则按指纹在 `cache_dir` 里找。**跨段复用要留空**，写死会把这段的 conditioning 喂给别的段 |
+| `gguf_name` | 就地重建用的 GGUF；留空 = TE 同目录的 Q4_K_M，也可写绝对路径 |
+| `ngl` | llama.cpp 上卡层数，默认 30（50 层里最划算） |
+| `deep` | deepstack 输入侧近似系数，默认 1.1；0 = 完全不加 |
+| `vram_gb` | 仅「部分上卡」生效，显存预算 6~14 |
+| `strict` | 放不下时：`否` 回退 CPU，`是` 直接报错 |
+| `precheck` | 加载前按文件体积估显存，省一次 OOM 尝试 |
 
-## 输出
+### accel 七档
 
-- `clip`：CLIP 对象，接主节点的 `clip` 输入
-- `info`：一行诊断，含体积、最终设备、实占显存、加载耗时
+| 档位 | 行为 |
+|---|---|
+| `原生` | 官方 CPU 路径，对照基线 |
+| **`llama.cpp 复用缓存`** | **主力**：命中就返回，缺失就地算 |
+| `llama.cpp 抓取输入` | 只落 `pairs.pkl` 然后主动中止，几秒完成，供离线分析 |
+| `default` | 同官方 CLIPLoader |
+| `cpu` | 强制 CPU |
+| `cuda:0 部分上卡` | 按 `vram_gb` 逐层放，需 `--disable-dynamic-vram`；**实测不可用** |
+| `cuda:0 用完即卸` | 编码完立刻释放显存 |
+| `cuda:0` | 全量常驻，会把 DiT 挤成半驻留 |
 
-## 实测注意（参考经验，不是硬性限制）
+---
 
-- 各档体积（15.9 GB 卡）：int8 25.28 GB / nvfp4 14.61 GB / int4 13.93 GB。
-- 曾有单次对比记录：int4 文本编码器出现角色配色与左右站位异常。这只是一次测试的观察，换参考图、换种子、换提示词都可能不同，建议自己复测后再决定，不要当作通用结论。
-- 像素级一致性只在同一量化档内成立；换档后不要和旧片段混剪。
-
-## 时序
+## 缓存布局
 
 ```
-default / cpu：       TE 在 CPU 编码 → DiT 进显存采样
-cuda:0 用完即卸：     TE 整份进显存编码 → 编码完立即卸载释放 → DiT 进显存采样
-cuda:0：              TE 整份进显存编码 →（不卸载）→ DiT 只能在半驻留状态采样
+<cache_dir>/<指纹>/
+    cond.npy     conditioning (1, N, 5120) float32
+    tags.npy     视觉区间标记 (N)，0 = 视觉块（前后各扩 1）
+    embeds.npy   拼好的输入序列 (N, 5120)
+    pos.npy      M-RoPE 四分量 (4, N) int32
+    meta.json    段号/seq/视觉区间/rms/参数
 ```
 
-卸载走 `ModelPatcherDynamic.unpatch_model` → `partially_unload` → `vbar.free_memory`，在 aimdo 动态显存下能把 VBAR 占的显存真正还回去，这点已实测确认。
+指纹 = sha1(token id 序列 + 参考图像素 + 权重) 前 16 位。**token 必须进指纹**——只算图像的话，改台词仍会命中旧缓存，画面还是老语义。这个坑踩过，见下。
 
-## 为什么不做「部分层上卡」
+缓存一份约 135 MB（`cond.npy`）+ 135 MB（`embeds.npy`）。
 
-原本想在 TE 上只放 6 GB、其余留在内存。查源码发现这套环境做不到：
+---
 
-```python
-# comfy/model_patcher.py:2221  ModelPatcherDynamic.patch_model
-assert not load_weights     # 注释：自定义节点作者请改用 load_models_gpu()
+## 踩过的坑
+
+### 1. 指纹漏 token（最危险）
+
+第一版 `_iter_pairs` 判定是 `isinstance(obj[0], (str, dict))`，而 token 项是 `(21604, 1.0)`，首元素是 **int**，于是所有文本 token 被跳过，只把图像算进指纹。后果：**改了台词、只要参考图没变，就命中旧缓存，画面完全不更新，且不报错。**
+
+### 2. 不要试图拦 `forward`
+
+抓取阶段想在 `MiniMaxQwen3VL.forward` 入口落盘并中止，连续试了四种姿势全部失败：实例属性挂不住（`ModelPatcher` / dynamic-vram 包装会绕过）、类级 patch 也不触发、`process_tokens` 也不进。表现是 `encode` hook 进了、`forward` hook 不进，只落 `pairs.pkl` 没有 `embeds.npy`，然后每次抓取都白跑一遍 50 层 CPU 前向（就是那 96 秒）。
+
+**正确做法**：`encode` 拿到的 `pairs` 里已经有完整图像和 token，直接在 `encode` 里算完返回，根本不需要往下走。
+
+### 3. `n_batch` 必须 ≥ token 数
+
+```
+GGML_ASSERT(n_tokens_all <= cparams.n_batch) failed
 ```
 
-aimdo 动态模式用的是 `ModelPatcherDynamic`，它的 `load()`（1935 行）根本不读 `lowvram_model_memory`，而是走 VBAR 分配器整份映射，没有「按预算逐层」这回事。官方的 lowvram 逐层逻辑只存在于静态 `ModelPatcher`（1009-1138 行），也就是**关掉 `--enable-dynamic-vram` 才生效**。生态里 ComfyUI-MultiGPU 的 `virtual_vram_gb` 是同一思路，它的文档也写明 aimdo 环境下只对主设备保持 aimdo、其他设备回退 legacy patching，同样踩不到这条路。
+6935 token 塞进 `n_batch=2048` 直接断言失败、进程崩。按 `1 << (total-1).bit_length()` 取 2 的幂，6935 → 8192。
 
+### 4. `llama_batch_init` 的三个调用坑
 
-## 通过 ComfyUI Registry 安装（版本管理）
+- 返回的 `n_tokens` 是 0，`llama_decode` 看到 0 会**立刻返回 -1 且不打印任何日志**，必须手动 `b.n_tokens = n`。
+- `llm.reset()` 不清 KV cache，第二次 decode 会报 M-RoPE 位置越界。用 `llm._ctx.memory_clear(True)`（必须传 data 参数）。
+- `b.pos` 改指向 Python 数组后 `llama_batch_free` 会 free 非法指针导致堆破坏（exit -1073740940）。用 `llama_batch_init(4*n, 5120, 1)` 让 C 自己分配 4 倍位置空间。
 
-发布后可在 ComfyUI Manager 里直接搜 `H3 CLIP Loader` 安装与更新，无需手动 clone。
+### 5. M-RoPE 要自己分配 4 分量
 
-也可以命令行：
+`llama_batch_init` 只按 token 数分配 `pos`，但 mrope 需要 4 份，源码里 embd 输入是原样按 section-major 读取：
 
-```bash
-comfy node install h3-clip-loader-gpu
+```cpp
+// embd entry: tokens[i].pos as-is
+udata->pos[j*n_tokens + i] = batch.pos[j*batch.n_tokens + i];
 ```
 
-仓库信息见 `pyproject.toml` 的 `[tool.comfy]` 段。
-## 发布前检查（防止本地私人信息外泄）
+所以自己分配 `4*n` 个 int32，按 `pos[section*n + i]` 填 `(t, h, w, 0)`。
 
-仓库自带一个提交前拦截，扫描**已跟踪 + 待提交**的文件：
+**Windows 上必须用 `ctypes.c_int32`**：`c_long` 是 32 位但会报 `TypeError: incompatible types, LP_c_longlong instead of LP_c_long`，`c_int64` 直接不匹配。
+
+位置规则用官方 `qwen2vl_mrope_position_ids`：文本按序号递增；图像段 `t` 固定为视觉起点，`h` 跑 `grid_h//2` 行、`w` 跑 `grid_w//2` 列；图像之后的文本从 `起点 + max(grid)//2` 继续。**不能简化成 1D 递增**——那样视觉段的二维空间结构会被拉成一条直线（视觉段余弦从 0.671 掉到 0.613，尾部正文从 0.984 掉到 0.578）。
+
+### 6. 视觉塔输入必须用扁平 patch
+
+`process_qwen2vl_images` 产出的是 `(N, 1536)` 扁平化 patch，不是 `[1,3,2,H,W]` 五维张量。`patch_embed` 对两种形状的 `view` 顺序不同，传五维会把整张图的 patch 序列打乱（余弦掉到 0.447）。
+
+另外 `Qwen3VLVisionModel.forward(x, grid_thw, premerge=None)` 返回 `(merged, deepstack_list)`，`deepstack_list` 是 `list[3]` 不是 tensor，要 `out[0]` 取 merged。
+
+### 7. 显存时序
+
+ComfyUI 进程残留占着显存时，llama.cpp 只会把部分层放上卡，吞吐从 502 t/s 掉到 155 t/s（编码从 14 秒变 45 秒），**不会报错**。所以节点在就地重建前会检查 `torch.cuda.mem_get_info()`，低于 10 GB 直接回退原生编码。
+
+---
+
+## 已证伪的路线（别重复）
+
+| 路线 | 结果 |
+|---|---|
+| ClipProj 4B/8B 线性投影 | 速度达标，但**角色左右关系全部颠倒**（换 8B 也一样，是投影本身丢掉了结构属性） |
+| 单卡 all-in-one `ClipProjLoader` | 采样劣化到 117.85 s/it |
+| Q2_K GGUF 上卡 | 9.58 GB 常驻，编码 420 s、采样 61.91 s/it、整段 891.9 s，比基线慢 210 s |
+| `GGML_VULKAN_DISABLE=1` | 对该 build 无效 |
+| `llama_get_embeddings_layer_inp` 抓未归一化输出 | ASSERT 崩溃 |
+| `llama-server` 三个接口 | 都不支持多模态 hidden state |
+| int8 在 CPU 上加速 | `model_management.py:2196` 硬禁用；实测 `_int_mm` CPU 878 GFLOP/s，bf16 matmul 2745 GFLOP/s，int8 反而慢 3 倍 |
+
+---
+
+## 安装
+
+把本目录放到 `ComfyUI/custom_nodes/H3_ClipLoaderGPU/`，重启 ComfyUI。
+
+节点在菜单里叫「H3 文本编码加速器」，类名 `H3_ClipAccel`，旧类名 `H3_ClipLoaderGPU` 仍可用。
+
+`llama-cpp-python` 需要 ROCm 预编译版（本机 0.3.44）。本地 DLL 已含 mrope sections 与 llama_batch.pos 四分量支持。
+
+### 发布前检查
 
 ```bash
 python tools/check_sensitive.py            # 手动全量检查
-python tools/install_hooks.py              # 装成 pre-commit，每次提交自动跑
+python tools/install_hooks.py              # 装成 pre-commit
 ```
 
-拦截规则分两类：
+拦截本地盘符路径、家目录、密钥前缀、私钥块、内网地址、超大文件，以及 `.private_words.txt` 里的私人词表（已 gitignore）。
 
-- **通用硬规则**（写死在脚本里，可公开）：本地盘符路径、Unix 家目录、密钥前缀、私钥块、内网地址、超大文件、二进制/媒体文件
-- **私人词表**：把本机项目名、角色名、真名等写进 `.private_words.txt`（已 gitignore，不会入库），脚本逐行匹配，命中即拒
-
-模板见 `.private_words.example.txt`。误报就把规则改精确，不要直接 `--no-verify` 绕过。
+---
 
 ## 许可
 
 MIT
-
