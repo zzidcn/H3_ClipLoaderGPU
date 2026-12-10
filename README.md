@@ -20,6 +20,65 @@ ComfyUI 自定义节点：让 MiniMax H3 的文本编码器在**显卡上**完�
 - Comfy-Org 导出的 4B/8B 编码器可能剥掉 `visual.*`（4B 的 fp8_scaled 就是）。缺视觉塔时参考图失效，细节会退化：粗瓷碗从两个变一个、票根文字糊成色块。
 - 判断有没有视觉塔，直接读 safetensors header 里的 `visual.merger.linear_fc2.weight`：shape[0] 是 2560/4096/5120 分别对应 4B/8B/32B，缺失就是纯文本塔。
 
+## llama.cpp + GGUF 路线：速度通过，视觉质量待补（2026-12-11）
+
+把 ComfyUI 专有 GGUF 重写成 llama.cpp 可加载格式后，用 `llama-cpp-python` 的 **`llama_batch.embd`** 直接喂拼接好的 embedding 序列，绕开 PyTorch 的 bf16 反量化路径。
+
+### 速度：599 token 0.78 秒（约 772 t/s）
+
+| 路径 | 编码耗时 | 相对 |
+|---|---|---|
+| int8 TE / CPU（PyTorch） | 96.5 s | 1× |
+| **llama.cpp Q4_K_M（30 层上卡）** | **0.78 s** | **≈124×** |
+
+### 质量：文本与正文近满，视觉段有差距
+
+对比同一条「`<Picture 1>:` + 一张 768×768 图 + 一句正文」、599 token 的序列，逐 token 归一化余弦（DiT 实际看到的形态）：
+
+| 区段 | 余弦 |
+|---|---|
+| 文本段（前 7） | **0.9960** |
+| 视觉段（576） | 0.6709 |
+| 尾部正文（16） | **0.9839** |
+| 全序列 | 0.6830 |
+
+文本和正文近乎无损，说明 50 层 transformer、M-RoPE、Q4_K_M 反量化这条主链是对的；差距集中在视觉塔输出的移植上，尚未定位。
+
+### 三个必须踩对的调用细节
+
+1. **`llama_batch_init` 之后要手动设 `n_tokens`**。`llama_batch_init(n, embd_dim, n_seq_max)` 返回的 `n_tokens` 是 0，`llama_decode` 看到 0 会**立刻返回 -1 且耗时 0 ms**，不带任何 ERROR 日志，极易误判成「长序列不支持」。
+
+2. **`llm.reset()` 不清 KV cache**。同一 context 第二次 decode 会报：
+
+   ```
+   the last position stored in the memory module of the context (i.e. the KV cache)
+   for sequence 0 is X = 7, but the input batch has starting position Y = 0
+   for M-RoPE, it is required that the position satisfies: X <= Y
+   ```
+
+   表现就是「第一次 8 个 token 能跑，第二次 9 个 token 就失败」。每次 decode 前用 `llama_memory_clear` / `memory_clear`，或换新 context。
+
+3. **M-RoPE 要自己分配 4 分量位置**。`llama_batch_init` 只按 token 数分配 `pos`，但 mrope 需要 4 份。源码里 embd 输入是原样读取：
+
+   ```cpp
+   // embd entry: tokens[i].pos as-is
+   udata->pos[j*n_tokens + i] = batch.pos[j*batch.n_tokens + i];   // section-major
+   ```
+
+   所以可以绕开 C API 的限制，自己分配 `4*n` 个 int32，按 `pos[section*n + i]` 填 `(t, h, w, 0)`，再把 `b.pos` 指过去。位置规则与 ComfyUI 的 `qwen2vl_mrope_position_ids` 一致：文本按序号递增；图像段 `t` 固定为视觉起点，`h = 起点 + i//24`、`w = 起点 + i%24`（24 = 48/2，即 patch 网格除以 merge size）；图像之后的文本从 `起点 + 24` 继续。
+
+   不做这一步（全用 1D 递增位置）时，文本段 0.797、视觉段 0.613、尾部正文 0.578 —— 视觉段的二维空间结构会被拉成一条直线。
+
+### 版本说明
+
+本地 `llama-cpp-python` 是 **0.3.44** 的 ROCm 预编译 wheel，比 PyPI 上的 0.3.38 更新，内核已包含 dsv4、plamo2、rwkv7 等新算子。**上面三个问题都不是版本问题，升级解决不了**，纯粹是调用姿势。
+
+### 尚未解决
+
+- 视觉段 0.671：需要拿 ComfyUI 原生视觉塔输出与移植版逐元素对齐，确认是位置编码插值、deepstack 分支，还是 dtype 差异。
+- 视觉塔输出尺度（rms 约 0.93）与最终输出的尺度还原系数（4.34）都还是近似值，未做逐 token 精确还原。
+- 显存时序未设计：13.25 GB 编码器与 19.53 GB DiT 不能共存，需要「编码完退出进程」的编排。
+
 ## 先说结论：16 GB 卡上不划算
 
 在 RX 9060 XT 16 GB + ROCm gfx1200 上实测，把 H3 文本编码器搬上显卡**没有收益，反而更慢**：
