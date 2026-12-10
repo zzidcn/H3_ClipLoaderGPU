@@ -1,6 +1,6 @@
 [project]
 name = "h3-clip-loader-gpu"
-version = "1.2.1"
+version = "1.2.2"
 description = "让 MiniMax H3 的文本编码器在显卡上编码，绕开 aimdo 的强制 CPU；含显存预判、自动选档、实占显存自检"
 license = { text = "MIT" }
 readme = "README.md"
