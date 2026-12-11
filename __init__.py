@@ -52,7 +52,12 @@ ngl=0 与 ngl=30 数值一致，编码耗时 3.68 s → 2.51 s。原先的"输�
 
 v1.6.1 提速：视觉塔 `patch_embed` 的 `Conv3d(kernel=stride=[2,16,16])` 在 ROCm 上单图 8.3 s，
 而它在 flat patch 上等价于一次 1536→1152 矩阵乘（3 ms）。节点只替换**实例**的 forward，
-5 图视觉塔 48.8 s → 11.3 s、首次重建 84.3 s → 36.7 s，vs 原生 32B 真值 0.984060 → 0.984079。
+5 图视觉塔 48.8 s → 11.3 s、首次重建 84.3 s → 34 s，vs 原生 32B 真值 0.984060 → 0.984079。
+
+v1.6.2：① 原生回退路径的视觉塔也打同一个实例补丁（单图 patch_embed 10.3 s → 0.0000 s），
+补丁**只在 GPU 上生效**（CPU 上 Conv3d 反而快 5 倍）；② 整块取 embeddings 替代 6935 次逐 token 取，
+结果逐位一致、同步点 6935 → 1；③ 试过放大 `n_ubatch`，**实测总耗时没变**（活从 decode 挪到取输出），
+已撤回，固定 1024——详见 README「踩坑 11」。
 
 ⚠️ GGUF 必须带 `qwen3vl.n_deepstack_layers`（=3）。缺键时 llama.cpp 静默按 0 处理、
 `n_embd_inp` 掉回 5120，这时喂 20480 宽会被越界读、`rc=0` 不报错只出垃圾；
@@ -352,27 +357,78 @@ def _seq_of(pairs):
 
 
 def _fast_patch_embed(pe):
-    """把视觉塔 patch_embed 的 Conv3d 换成等价矩阵乘（实测快 2700 倍）。
+    """把视觉塔 patch_embed 的 Conv3d 换成等价矩阵乘（GPU 上实测快 2700 倍）。
 
     `Qwen35VisionPatchEmbed` 用 `Conv3d(3→1152, kernel=stride=[2,16,16])` 逐 patch 卷积，
     输入已经是 flat patch，所以数学上就是一次 1536 → 1152 的线性。ROCm 上这个 Conv3d
     单图要 8.3 s（27 层 Transformer 加起来才 1.3 s、merger 0.01 s），换成 addmm 只要 3 ms；
     输出 maxabs 差 1.1e-5，5 图视觉塔 48.8 s → 6.7 s。
 
-    只改实例，不动类全局——其它用同一类的工作流不受影响。形状对不上返回 None（走原实现）。
+    **只在 GPU 上替换**：CPU 上 Conv3d 反而更快（实测 0.07 s/图 vs 矩阵乘 0.35 s/图），
+    所以每次调用按输入/权重设备判断，落在 CPU 就走原实现。
+
+    只改实例，不动类全局——其它用同一类的工作流不受影响。形状对不上返回 None。
     """
     w = pe.proj.weight
     shape = (pe.in_channels, pe.temporal_patch_size, pe.patch_size, pe.patch_size)
     if tuple(w.shape[1:]) != shape:
         return None
     k = pe.in_channels * pe.temporal_patch_size * pe.patch_size * pe.patch_size
-    W = w.reshape(w.shape[0], k).t().contiguous()
     b = pe.proj.bias
+    conv_fwd = type(pe).forward
+    cache = {}
 
     def fwd(x):
+        if x.device.type != "cuda" or w.device.type != "cuda":
+            return conv_fwd(pe, x)
+        key = x.dtype
+        W = cache.get(key)
+        if W is None:
+            W = w.reshape(w.shape[0], k).to(x.dtype).t().contiguous()
+            cache[key] = W
         x = x.reshape(x.shape[0], k)
-        return torch.addmm(b, x, W) if b is not None else x @ W
+        if b is None:
+            return x @ W
+        return torch.addmm(b.to(x.dtype), x, W)
     return fwd
+
+
+def _patch_native_visual(clip, tag=""):
+    """给**原生回退路径**的视觉塔实例打同样的 patch_embed 补丁。
+
+    节点的原生回退（显存不足 / GGUF 缺键 / 不带加速）走 `comfy.sd.load_clip`，
+    视觉塔挂在 `clip.cond_stage_model.visual` 上。生产里 25 GB TE 只能部分上卡，
+    视觉塔是在 GPU 上跑的（整塔在 CPU 上单图要 132 s，5 图 660 s，而生产原生只要 96.5 s），
+    所以那 41 s 的 Conv3d 病态在回退路径同样存在。
+
+    实例级：只改这一个 CLIP 对象，别的工流不受影响。拿不到就静默跳过。
+    """
+    try:
+        vm = getattr(getattr(clip, "cond_stage_model", None), "visual", None)
+        pe = getattr(vm, "patch_embed", None)
+        if pe is None:
+            return False
+        f = _fast_patch_embed(pe)
+        if f is None:
+            return False
+        pe.forward = f
+        print("%s 原生视觉塔 patch_embed：Conv3d → 矩阵乘（实例级，仅 GPU 生效）" % tag, flush=True)
+        return True
+    except Exception as e:
+        print("%s 原生视觉塔补丁跳过：%s" % (tag, e), flush=True)
+        return False
+
+
+def _pick_ubatch(total, n_batch, ngl, tag=""):
+    """[已撤回] 曾按空闲显存自适应放大 n_ubatch，实测**不通过验收**，固定 1024。
+
+    背景：整段一次喂（ubatch=8192）decode 从 13.9 s 降到 7.7 s 看着是白赚，
+    但 GPU 的活只是从 decode 窗口挪到了取输出窗口（取输出 1.1 s → 8.9 s），
+    合计 16.6 s 反而比 1024 的 15.0 s 慢；整条链路总耗时 36.0 s ≈ 36.7 s 没变，
+    还多吃了 4.5 GB 显存、余弦从 0.984079 掉到 0.983954。
+    「decode 变快」是假象——**必须看整条链路的总时间**，不能看单段。
+    """
+    return 1024
 
 
 def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
@@ -499,14 +555,19 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
         os.environ["PATH"] = tdir + os.pathsep + lcp + os.pathsep + os.environ.get("PATH", "")
         import llama_cpp as L
 
+    print("%s   组装 X/POS 完成，累计 %.2fs" % (tag, time.time() - t0), flush=True)
     n_batch = max(2048, 1 << max(0, (total - 1).bit_length()))
     n_ctx = max(4096, ((total // 1024) + 2) * 1024)
+    n_ub = _pick_ubatch(total, n_batch, ngl, tag)
+    _t = time.time()
     llm = L.Llama(model_path=gguf_path, n_gpu_layers=ngl, n_ctx=n_ctx,
-                  n_batch=n_batch, n_ubatch=1024, embeddings=True,
+                  n_batch=n_batch, n_ubatch=n_ub, embeddings=True,
                   pooling_type=L.LLAMA_POOLING_TYPE_NONE, logits_all=False, verbose=False)
+    print("%s   llama 加载 %.2fs" % (tag, time.time() - _t), flush=True)
     ctx = C.c_void_p(llm._ctx.ctx)
     L.llama_set_embeddings(ctx, True)
     llm._ctx.memory_clear(True)
+    _t = time.time()
     Xc = np.ascontiguousarray(X, dtype=np.float32)
     b = L.llama_batch_init(4 * total, wide, 1)
     C.memmove(b.embd, Xc.ctypes.data, total * wide * 4)
@@ -518,6 +579,7 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
         for i in range(total):
             b.pos[s * total + i] = int(POS[s, i])
     b.n_tokens = total
+    print("%s   batch 准备 %.2fs（%d 次 ctypes 赋值）" % (tag, time.time() - _t, total * 3 + 4 * total), flush=True)
     t1 = time.time()
     rc = L.llama_decode(ctx, b)
     dt = time.time() - t1
@@ -525,10 +587,20 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
         del llm
         gc.collect(); torch.cuda.empty_cache()
         raise RuntimeError("llama_decode rc=%d" % rc)
-    H = np.stack([np.ctypeslib.as_array(L.llama_get_embeddings_ith(ctx, i), shape=(5120,)).copy()
-                  for i in range(total)]) * 4.34
+    # 整块取 embeddings：逐 token 调 llama_get_embeddings_ith 是 6935 次 host-device 往返，
+    # 每次一次 GPU 同步，ubatch 越大越慢（实测 1024 → 1.14 s、8192 → 8.32 s），
+    # 正好把大 ubatch 省下的 decode 时间吃光。整块取 0.01 s，结果逐位一致（maxabs 0）。
+    try:
+        H = np.ctypeslib.as_array(L.llama_get_embeddings(ctx), shape=(total, 5120)).copy()
+    except Exception:
+        H = np.stack([np.ctypeslib.as_array(L.llama_get_embeddings_ith(ctx, i), shape=(5120,)).copy()
+                      for i in range(total)])
+    H *= 4.34
+    print("%s   取输出 %.2fs" % (tag, time.time() - t1 - dt), flush=True)
+    _t = time.time()
     del llm
     gc.collect(); torch.cuda.empty_cache()
+    print("%s   释放 llama %.2fs" % (tag, time.time() - _t), flush=True)
     cond = H[None].astype(np.float32)
     print("%s   llama.cpp %d token %.2fs（%.0f t/s）" % (tag, total, dt, total / max(dt, 1e-6)), flush=True)
 
@@ -942,6 +1014,9 @@ class H3ClipAccel:
             on_gpu = False
             note = "加载期 OOM → 回退 CPU"
             clip = comfy.sd.load_clip(model_options=_opts(False), **kwargs)
+
+        # ── 原生回退路径的视觉塔也提速（实例级，仅 GPU 生效）──────────
+        _patch_native_visual(clip, "[H3-ENC]")
 
         # ── 用完即卸：包住 encode，编完释放显存 ──────────────────
         if on_gpu and unload_after:
