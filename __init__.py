@@ -462,11 +462,18 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
     n_img = sum(1 for it in seq if isinstance(it[0], dict))
     n_tok = len(seq) - n_img
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    # 视觉塔必须 float32：原生 comfy/text_encoders/qwen3vl.py:67 就是 fp32 喂入。
-    # 曾用 bf16，实测同一输入 cos 从 0.9925 掉到 0.9865（视觉段 0.9924 → 0.9865，
-    # 1014 个视觉 token 里 185 个 cos<0.999、最差 0.66），代价只有视觉塔 11s → 15s。
-    td = torch.float32
-    print("%s 就地重建：文本 %d / 图 %d" % (tag, n_tok, n_img), flush=True)
+    # 视觉塔默认 fp16（v1.6.3 起）：5 图视觉塔 12.4 s → 4.9 s，整条链路 34.6 s → 26.5 s。
+    # 质量代价 vs 原生 32B 真值 cos 0.984297 → 0.983683（-0.0006），只相当于 Q4 GGUF
+    # 本身 0.0157 误差预算的 4%；逐图差异与 fp32 复测波动同量级。
+    # 只用 fp16 不用 bf16：bf16 尾数只有 8 bit，实测同一输入 cos 0.9925 → 0.9865
+    # （1014 个视觉 token 里 185 个 cos<0.999、最差 0.66）；fp16 尾数 11 bit，
+    # 视觉塔特征对 fp32 的 cos 为 0.999900。
+    # 要旧基线就用环境变量 H3_VIS_DTYPE=fp32 退回（原生 comfy/text_encoders/qwen3vl.py:67 是 fp32 喂入）。
+    td = torch.float16
+    if os.environ.get("H3_VIS_DTYPE", "").lower() in ("fp32", "float32", "single"):
+        td = torch.float32
+    print("%s 就地重建：文本 %d / 图 %d（视觉塔 %s）"
+          % (tag, n_tok, n_img, "fp16" if td == torch.float16 else "fp32"), flush=True)
 
     vis, grids = [], []
     if n_img:
