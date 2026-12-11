@@ -50,6 +50,10 @@ ngl=0 与 ngl=30 数值一致，编码耗时 3.68 s → 2.51 s。原先的"输�
 视觉塔必须 fp32（原生 qwen3vl.py:67 就是 fp32 喂入）：bf16 下同一输入余弦掉到 0.9865，
 代价只有单图 10.9 s → 15.0 s，没有理由用 bf16。
 
+v1.6.1 提速：视觉塔 `patch_embed` 的 `Conv3d(kernel=stride=[2,16,16])` 在 ROCm 上单图 8.3 s，
+而它在 flat patch 上等价于一次 1536→1152 矩阵乘（3 ms）。节点只替换**实例**的 forward，
+5 图视觉塔 48.8 s → 11.3 s、首次重建 84.3 s → 36.7 s，vs 原生 32B 真值 0.984060 → 0.984079。
+
 ⚠️ GGUF 必须带 `qwen3vl.n_deepstack_layers`（=3）。缺键时 llama.cpp 静默按 0 处理、
 `n_embd_inp` 掉回 5120，这时喂 20480 宽会被越界读、`rc=0` 不报错只出垃圾；
 所以 `_build_cond` 先读这个键，缺键直接报错并回退原生编码。
@@ -347,6 +351,30 @@ def _seq_of(pairs):
             return x
 
 
+def _fast_patch_embed(pe):
+    """把视觉塔 patch_embed 的 Conv3d 换成等价矩阵乘（实测快 2700 倍）。
+
+    `Qwen35VisionPatchEmbed` 用 `Conv3d(3→1152, kernel=stride=[2,16,16])` 逐 patch 卷积，
+    输入已经是 flat patch，所以数学上就是一次 1536 → 1152 的线性。ROCm 上这个 Conv3d
+    单图要 8.3 s（27 层 Transformer 加起来才 1.3 s、merger 0.01 s），换成 addmm 只要 3 ms；
+    输出 maxabs 差 1.1e-5，5 图视觉塔 48.8 s → 6.7 s。
+
+    只改实例，不动类全局——其它用同一类的工作流不受影响。形状对不上返回 None（走原实现）。
+    """
+    w = pe.proj.weight
+    shape = (pe.in_channels, pe.temporal_patch_size, pe.patch_size, pe.patch_size)
+    if tuple(w.shape[1:]) != shape:
+        return None
+    k = pe.in_channels * pe.temporal_patch_size * pe.patch_size * pe.patch_size
+    W = w.reshape(w.shape[0], k).t().contiguous()
+    b = pe.proj.bias
+
+    def fwd(x):
+        x = x.reshape(x.shape[0], k)
+        return torch.addmm(b, x, W) if b is not None else x @ W
+    return fwd
+
+
 def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
     """就地重建 conditioning：视觉塔(GPU) + 文本查表 + M-RoPE + llama.cpp。
     返回 (cond[1,N,5120] float32, tags[N] int64, N)。
@@ -395,6 +423,10 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
         vm = Qwen3VLVisionModel(cfg, device=dev, dtype=td, ops=comfy.ops.disable_weight_init)
         vm.load_state_dict(sd, strict=False)
         vm = vm.to(dev).eval()
+        _fast = _fast_patch_embed(vm.patch_embed)
+        if _fast is not None:
+            vm.patch_embed.forward = _fast
+            print("%s patch_embed：Conv3d → 等价矩阵乘（ROCm 上 Conv3d 慢 2700 倍）" % tag, flush=True)
         with torch.no_grad():
             for it in seq:
                 if not isinstance(it[0], dict):
