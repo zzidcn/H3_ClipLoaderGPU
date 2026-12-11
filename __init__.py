@@ -309,18 +309,28 @@ def _fingerprint(pairs):
 # 表现为 encode hook 进了、forward hook 不进（抓取只落 pairs.pkl 没有 embeds）。
 _CFG = {"mode": ACCEL_NATIVE, "root": None, "cond_file": None,
         "te_path": None, "gguf": None, "ngl": 30,
-        # 缓存保留策略：keep=份数上限（0=不限），max_gb=容量上限（0=不限）
-        "keep": 20, "max_gb": 0.0}
+        # 缓存保留策略：keep=份数上限（0=不限），max_gb=容量上限（0=不限），
+        # cap_keep=抓取目录份数上限（0=不限），keep_debug=是否留 embeds/pos/pairs/vis
+        "keep": 20, "max_gb": 0.0, "cap_keep": 3, "keep_debug": False}
 _PATCHED = {"hooks": False}
 
 
 # ────────────────────────────────────────────────────────────
-# 缓存保留策略（v1.6.4）
+# 缓存保留策略（v1.6.4 起，v1.6.5 扩展）
 # 一份缓存 = tokens × 40 KB（cond.npy 与 embeds.npy 各 20 KB/token，
 # 都是 N×5120×4 字节）。实测 5545 token = 216.7 MB，一集 6 段 ≈ 1.3 GB。
-# 以前只写不删，重启也不清 —— 现在按「份数」或「容量」自动裁剪。
-# 只处理指纹目录（目录里有 cond.npy），`cap_*` 抓取产物不动（那是调试用的原始输入）。
+# 以前只写不删，重启也不清 —— 现在分三件事自动管：
+#   ① 指纹目录按「份数 / 容量」裁（cache_keep / cache_max_gb）
+#   ② 调试件剥掉（embeds / pos / pairs.pkl / vis_* / *_backup.npy）→ 单份体积减半
+#   ③ cap_* 抓取目录按「份数」裁（capture_keep，一份实测 867 MB）
 # ────────────────────────────────────────────────────────────
+# 这些文件对「命中出片」没用，只在离线分析（复算余弦 / 看视觉 tag）时才需要。
+_DEBUG_FILES = ("pairs.pkl", "vis_cache.npz", "vis_merged.npy",
+                "vis_deep0.npy", "vis_deep1.npy", "vis_deep2.npy",
+                "embeds.npy", "pos.npy")
+_DEBUG_GLOBS = ("*_backup.npy", "cond_v15x*.npy", "*.tmp")
+
+
 def _dir_mb(p):
     try:
         return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) / 2 ** 20
@@ -328,22 +338,84 @@ def _dir_mb(p):
         return 0.0
 
 
-def _prune_cache(root, keep=20, max_gb=0.0, protect=None, tag="[H3-ENC]"):
+def _strip_debug(d):
+    """剥掉调试件，只留 cond.npy / tags.npy / meta.json。返回释放的 MB。
+
+    注意：删目录里的文件会把**目录 mtime 刷成现在**，LRU 排序会因此把最旧的目录
+    误判成最新（实测踩到）。所以剥完要把原 mtime 写回去。
+    """
+    freed = 0.0
+    try:
+        st = d.stat()
+    except Exception:
+        st = None
+    try:
+        for name in _DEBUG_FILES:
+            f = d / name
+            if f.is_file():
+                freed += f.stat().st_size / 2 ** 20
+                f.unlink()
+        for pat in _DEBUG_GLOBS:
+            for f in d.glob(pat):
+                if f.is_file():
+                    freed += f.stat().st_size / 2 ** 20
+                    f.unlink()
+    except Exception:
+        pass
+    if st is not None and freed > 0:
+        try:
+            os.utime(d, (st.st_atime, st.st_mtime))
+        except Exception:
+            pass
+    return freed
+
+
+def _prune_cache(root, keep=20, max_gb=0.0, protect=None, tag="[H3-ENC]",
+                 cap_keep=3, keep_debug=False):
     """按份数/容量裁剪缓存目录；protect=刚写入的那一份，永不删。"""
     if not root or not os.path.isdir(root):
         return
     keep = int(keep or 0)
+    cap_keep = int(cap_keep or 0)
     max_bytes = float(max_gb or 0) * 2 ** 30
-    if keep <= 0 and max_bytes <= 0:
-        return                      # 两档都关 = 不清理（旧行为）
+    if keep <= 0 and max_bytes <= 0 and cap_keep <= 0 and keep_debug:
+        return                      # 全都关 = 不清理（旧行为）
     protect = os.path.abspath(protect) if protect else None
     try:
-        cands = [d for d in pathlib.Path(root).iterdir()
-                 if d.is_dir() and (d / "cond.npy").exists()
-                 and not d.name.startswith("cap_")]
+        all_dirs = [d for d in pathlib.Path(root).iterdir() if d.is_dir()]
     except Exception as e:
         print("%s 缓存清理跳过：%s" % (tag, e), flush=True)
         return
+    caps = [d for d in all_dirs if d.name.startswith("cap_")]
+    fps = [d for d in all_dirs
+           if (d / "cond.npy").exists() and not d.name.startswith("cap_")]
+    # 有 cond 但没 meta = 重建中断的半成品，或 v1.5.x 老模式盐的残留：永远不会命中，
+    # 留着只会占位、还会把真缓存挤出 keep 配额 → 直接删。
+    stale = [d for d in fps if not (d / "meta.json").exists()]
+    cands = [d for d in fps if (d / "meta.json").exists()]
+    freed = 0.0
+    for d in stale:
+        mb = _dir_mb(d)
+        try:
+            shutil.rmtree(d)
+            freed += mb
+        except Exception as e:
+            print("%s 残留目录删除失败 %s：%s" % (tag, d.name, e), flush=True)
+    if stale:
+        print("%s 清掉 %d 份不可用残留（缺 meta.json/老版本）：%.0f MB"
+              % (tag, len(stale), freed), flush=True)
+
+    # ③ 抓取目录：只按份数留最新的
+    if cap_keep > 0 and len(caps) > cap_keep:
+        caps.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+        for d in caps[cap_keep:]:
+            mb = _dir_mb(d)
+            try:
+                shutil.rmtree(d)
+                freed += mb
+            except Exception as e:
+                print("%s 抓取目录删除失败 %s：%s" % (tag, d.name, e), flush=True)
+
     cands.sort(key=lambda d: d.stat().st_mtime, reverse=True)   # 新 → 旧
     doomed = []
     if keep > 0:
@@ -357,7 +429,6 @@ def _prune_cache(root, keep=20, max_gb=0.0, protect=None, tag="[H3-ENC]"):
                 continue
             doomed.append(d)
             total -= _dir_mb(d) * 2 ** 20
-    freed = 0.0
     for d in doomed:
         if protect and os.path.abspath(str(d)) == protect:
             continue
@@ -367,12 +438,44 @@ def _prune_cache(root, keep=20, max_gb=0.0, protect=None, tag="[H3-ENC]"):
             freed += mb
         except Exception as e:
             print("%s 缓存删除失败 %s：%s" % (tag, d.name, e), flush=True)
+
+    # ② 留在盘上的指纹目录：剥调试件（受保护的那份也剥，只留运行必需）
+    if not keep_debug:
+        for d in cands:
+            if d.exists():
+                freed += _strip_debug(d)
+
     left = [d for d in cands if d.exists()]
     total_mb = sum(_dir_mb(d) for d in left)
-    if doomed:
-        print("%s 缓存清理：删 %d 份 / %.0f MB，现存 %d 份 / %.2f GB（keep=%d, max=%.1fGB）"
-              % (tag, len(doomed), freed, len(left), total_mb / 1024, keep, max_gb), flush=True)
+    if freed > 0.5:
+        print("%s 缓存清理：释放 %.0f MB，现存 %d 份 / %.2f GB、抓取 %d 份（keep=%d, max=%.1fGB, cap_keep=%d）"
+              % (tag, freed, len(left), total_mb / 1024,
+                 len([d for d in caps if d.exists() and d.name.startswith("cap_")]),
+                 keep, max_gb, cap_keep), flush=True)
     return len(doomed)
+
+
+def _cache_report(root, tag="[H3-ENC]"):
+    """启动时报一次缓存家底，便于及时发现「一直涨」。"""
+    if not root or not os.path.isdir(root):
+        return
+    try:
+        fps, caps, other = [], [], 0.0
+        for d in pathlib.Path(root).iterdir():
+            if not d.is_dir():
+                continue
+            mb = _dir_mb(d)
+            if d.name.startswith("cap_"):
+                caps.append(mb)
+            elif (d / "cond.npy").exists():
+                fps.append(mb)
+            else:
+                other += mb
+        print("%s 缓存家底：%d 份指纹 / %.2f GB，%d 份 cap / %.2f GB，其它 %.0f MB（%s）"
+              % (tag, len(fps), sum(fps) / 1024, len(caps), sum(caps) / 1024,
+                 other, root), flush=True)
+    except Exception:
+        pass
 
 
 def _save_capture(embeds, embeds_info, grid_src, tag, d):
@@ -689,7 +792,10 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
     print("%s   llama.cpp %d token %.2fs（%.0f t/s）" % (tag, total, dt, total / max(dt, 1e-6)), flush=True)
 
     os.makedirs(out_dir, exist_ok=True)
-    np.save(os.path.join(out_dir, "cond.npy"), cond)
+    # cond.npy 先写临时名再原子替换：中途崩掉不会留下「有 cond 没 meta」的半份
+    tmp = os.path.join(out_dir, "cond.npy.tmp")
+    np.save(tmp, cond)
+    os.replace(tmp, os.path.join(out_dir, "cond.npy"))
     # embeds.npy 保持文档里的 N×5120 口径（纯输入 embeddings，不含 deepstack 槽）
     np.save(os.path.join(out_dir, "embeds.npy"), X[:, :5120])
     np.save(os.path.join(out_dir, "pos.npy"), POS)
@@ -698,6 +804,7 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
     else:
         tags = np.ones(total, dtype=np.int64)
     np.save(os.path.join(out_dir, "tags.npy"), tags)
+    # meta.json 最后写，充当「这份缓存完整」的哨兵（命中要求它在）
     with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({"seq": int(total), "text_tokens": int(n_tok), "images": int(n_img),
                    "vision_ranges": [[int(e["index"]), int(e["size"])] for e in embeds_info],
@@ -791,6 +898,11 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "pairs.pkl"), "wb") as f:
                 pickle.dump(pairs, f)
+            # 抓取档每跑一次就是一份（实测 867 MB），顺手按份数裁掉最旧的
+            _prune_cache(root, _CFG.get("keep", 20), _CFG.get("max_gb", 0.0),
+                         protect=d, tag=tag,
+                         cap_keep=_CFG.get("cap_keep", 3),
+                         keep_debug=True)      # 抓取件本身就是调试件，别剥
             raise RuntimeError(
                 "%s 抓取模式：真实输入已保存到 %s，主动中止（未跑前向，未烧采样）" % (tag, d))
 
@@ -798,7 +910,10 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
         d = os.path.dirname(forced) if forced else os.path.join(root, fp)
         npy = forced if forced else os.path.join(d, "cond.npy")
 
-        if os.path.exists(npy):
+        # 命中要求 meta.json 在位（它是重建时最后写的哨兵）：中途崩掉只会留下半个
+        # cond.npy，旧逻辑把它当真命中、tags 退化成全 1 → 视觉 tag 全丢，质量悄悄掉。
+        complete = bool(forced) or os.path.exists(os.path.join(d, "meta.json"))
+        if os.path.exists(npy) and complete:
             t0 = time.time()
             x = torch.from_numpy(np.load(npy)).float()
             tpath = os.path.join(d, "tags.npy")
@@ -811,8 +926,13 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
                   flush=True)
             # 命中也要顺手裁一次：份数上限可能已被别的任务撑爆，而这条路径不写新缓存
             _prune_cache(root, _CFG.get("keep", 20), _CFG.get("max_gb", 0.0),
-                         protect=d, tag=tag)
+                         protect=d, tag=tag,
+                         cap_keep=_CFG.get("cap_keep", 3),
+                         keep_debug=_CFG.get("keep_debug", False))
             return (x, None, {"minimax_token_tags": tags})
+        if os.path.exists(npy) and not complete:
+            print("%s ⚠️ 缓存 %s 缺 meta.json（上次重建中断的半成品），按未命中重算"
+                  % (tag, fp), flush=True)
 
         # 缓存缺失：先看有没有算的条件
         te = _CFG.get("te_path")
@@ -820,20 +940,48 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
         if not te or not gguf or not os.path.exists(str(gguf)):
             print("%s ⚠️ 缓存缺失且缺 TE/GGUF 路径，回退原生编码" % tag)
             return _orig(self, pairs)
+        free0 = 0.0
         try:
-            free = torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 0
+            free0 = torch.cuda.mem_get_info()[0] / 1024 ** 3
+            # 先自己把显存要回来再判断：上一段采样用了 DynamicVRAM 流式加载，
+            # 模型卸载之后 torch 的 reserved 池不会还给驱动（实测 16GB 卡上白占 5~6GB），
+            # llama.cpp 看到的就是「只剩 7.5GB」。这里 unload + empty_cache 把池子吐回去。
+            try:
+                mm.unload_all_models()
+            except Exception:
+                pass
+            try:
+                mm.soft_empty_cache()
+            except Exception:
+                torch.cuda.empty_cache()
+            free = torch.cuda.mem_get_info()[0]
         except Exception:
             free = 0
-        if free < 10 * 1024 ** 3:
-            print("%s ⚠️ 显存只剩 %.1f GB（需 ≥10 GB 跑 llama.cpp），回退原生编码"
-                  % (tag, free / 1024 ** 3))
-            return _orig(self, pairs)
+        need = 10 * 1024 ** 3
+        if free <= 0:
+            free = int(free0 * 1024 ** 3)
+        if free < need:
+            # 还是不够：按可用显存降 ngl（30 层里最划算，少几层也不至于退回 CPU 十几分钟）
+            base_ngl = int(_CFG.get("ngl", 30))
+            by_free = int(base_ngl * (free / need) * 0.9)
+            ngl = max(12, min(base_ngl, by_free))
+            if free < 6 * 1024 ** 3:
+                print("%s ⚠️ 显存只剩 %.1f GB（回收前 %.1f GB，需 ≥10 GB），回退原生编码"
+                      % (tag, free / 1024 ** 3, free0), flush=True)
+                return _orig(self, pairs)
+            print("%s ℹ️ 显存只剩 %.1f GB（回收前 %.1f GB），降档跑 llama.cpp：ngl %d → %d"
+                  % (tag, free / 1024 ** 3, free0, base_ngl, ngl), flush=True)
+        else:
+            ngl = int(_CFG.get("ngl", 30))
+            if free0 and free0 < free / 1024 ** 3:
+                print("%s ℹ️ 回收显存 %.1f → %.1f GB" % (tag, free0, free / 1024 ** 3),
+                      flush=True)
 
         print("%s 缓存缺失，就地重建（指纹 %s）→ %s" % (tag, fp, d), flush=True)
         try:
             cond, tags_np, total = _build_cond(
                 pairs, d, tag, te, gguf,
-                ngl=int(_CFG.get("ngl", 30)))
+                ngl=ngl)
         except Exception as e:
             print("%s ⚠️ 就地重建失败，回退原生编码：%s" % (tag, e))
             import traceback
@@ -841,7 +989,9 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
             return _orig(self, pairs)
         # 新写完一份，按份数/容量裁一次（刚写的那份受保护）
         _prune_cache(root, _CFG.get("keep", 20), _CFG.get("max_gb", 0.0),
-                     protect=d, tag=tag)
+                     protect=d, tag=tag,
+                     cap_keep=_CFG.get("cap_keep", 3),
+                     keep_debug=_CFG.get("keep_debug", False))
         return (torch.from_numpy(cond), None,
                 {"minimax_token_tags": torch.from_numpy(tags_np)})
 
@@ -898,6 +1048,14 @@ class H3ClipAccel:
                                            "advanced": True,
                                            "tooltip": "缓存总容量上限（GB），超出时从最旧开始删；"
                                                       "0 = 不限容量。与份数上限任一先触发即清理。"}),
+                "capture_keep": ("INT", {"default": 3, "min": 0, "max": 1000, "step": 1,
+                                         "advanced": True,
+                                         "tooltip": "「抓取输入」档产出的 cap_* 目录保留份数，"
+                                                    "按最新优先；一份可达 0.9 GB。0 = 不限。"}),
+                "keep_debug": (["否（只留 cond+tags）", "是（保留 embeds/pos/pairs/vis）"],
+                               {"default": "否（只留 cond+tags）",
+                                "tooltip": "裁剪时是否保留调试件。关掉后单份缓存体积减半"
+                                           "（只影响离线分析，不影响出片）。"}),
             },
         }
 
@@ -994,7 +1152,8 @@ class H3ClipAccel:
     def load_clip(self, clip_name, type="minimax", accel=ACCEL_NATIVE,
                   cache_dir=_DEFAULT_CACHE, cond_file="", gguf_name="",
                   ngl=30, vram_gb=10.0, strict=_FALLBACK,
-                  precheck="开（先算显存再加载）", cache_keep=20, cache_max_gb=0.0):
+                  precheck="开（先算显存再加载）", cache_keep=20, cache_max_gb=0.0,
+                  capture_keep=3, keep_debug="否（只留 cond+tags）"):
         t0 = time.time()
 
         # llama.cpp 两档：编码器本身仍按 CPU 起，只有视觉塔和 hook 上卡
@@ -1007,9 +1166,13 @@ class H3ClipAccel:
         _CFG["ngl"] = int(ngl)
         _CFG["keep"] = int(cache_keep or 0)
         _CFG["max_gb"] = float(cache_max_gb or 0)
+        _CFG["cap_keep"] = int(capture_keep or 0)
+        _CFG["keep_debug"] = str(keep_debug).startswith("是")
         _CFG["te_path"] = None
         _CFG["gguf"] = None
         _ensure_class_hooks()
+        if llama:
+            _cache_report(_CFG["root"])
 
         partial = device == MODE_PART
         unload_after = device == MODE_UNLOAD
