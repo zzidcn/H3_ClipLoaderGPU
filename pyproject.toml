@@ -1,7 +1,7 @@
 [project]
 name = "h3-clip-loader-gpu"
-version = "1.5.1"
-description = "MiniMax-H3 文本编码加速：llama.cpp + GGUF 把 32B 编码器从 CPU 的 96.5 秒压到 61 秒（首次）/ 28 毫秒（缓存），含指纹缓存、就地重建与显存自检"
+version = "1.6.0"
+description = "MiniMax-H3 文本编码加速：llama.cpp + GGUF 把 32B 编码器从 CPU 的 96.5 秒压到 84 秒（首次）/ 28 毫秒（缓存），含真 deepstack 注入、指纹缓存、就地重建与显存自检"
 license = { text = "MIT" }
 readme = "README.md"
 requires-python = ">=3.9"

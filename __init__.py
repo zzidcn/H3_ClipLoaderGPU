@@ -41,18 +41,18 @@
 
 已知边界
 --------
-deepstack 中间层注入：本节点目前仍用输入侧近似（视觉段 +1.1×(d0+d1+d2)）
-把视觉段余弦从 0.7488 补到 0.8130，全序列 0.8199。
+deepstack 中间层注入：v1.6.0 起走**真注入** —— 按 `n_embd_inp = 5120 × (1 + n_deepstack_layers)`
+喂入，三层 deepstack 填进 `5120×(k+1)` 槽位，由 llama.cpp 在第 0/1/2 层相加。
+实测 1037 token 对照 32B 原生 deep 基线：全序列 0.9922 / 视觉段 0.9921（v1.5.x 输入侧近似是 0.8130），
+ngl=0 与 ngl=30 数值一致，编码耗时 3.68 s → 2.51 s。原先的"输入侧近似系数 1.1"已删除；
+指纹加了模式盐，v1.5.x 的老 cond.npy 自动失效。
 
-2026-12-11 更正：早期"llama.cpp 侧缺 deepstack 注入接口"的说法是错的 ——
-构建里有 `n_deepstack_layers` 键与注入代码，只是 GGUF 没写
-`qwen3vl.n_deepstack_layers`（`required=false` 静默取 0 → `n_embd_inp` 掉回 5120）。
-补上该键（=3）并按 20480 宽喂入后实测视觉段 0.9928（CPU / ngl=0 / 1037 token），
-编码耗时不变，**不需要改 llama.cpp 源码**。
+视觉塔必须 fp32（原生 qwen3vl.py:67 就是 fp32 喂入）：bf16 下同一输入余弦掉到 0.9865，
+代价只有单图 10.9 s → 15.0 s，没有理由用 bf16。
 
-节点侧落地（喂 20480 宽 + 真 deepstack、删掉 1.1 近似）尚未做。
-⚠️ 键与节点必须同版本上：带键的 GGUF 配 5120 宽喂法会被按 20480 步长越界读，
-`rc=0` 不报错、只出 0.555 的静默废片。
+⚠️ GGUF 必须带 `qwen3vl.n_deepstack_layers`（=3）。缺键时 llama.cpp 静默按 0 处理、
+`n_embd_inp` 掉回 5120，这时喂 20480 宽会被越界读、`rc=0` 不报错只出垃圾；
+所以 `_build_cond` 先读这个键，缺键直接报错并回退原生编码。
 """
 
 import hashlib
@@ -172,9 +172,106 @@ def _iter_pairs(obj, depth=0):
                 yield from _iter_pairs(x, depth + 1)
 
 
+# ── GGUF 元数据：deepstack 层数 ────────────────────────────────
+_GGUF_SCALAR_SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_DS_CACHE = {}
+
+
+def _gguf_n_deepstack(path):
+    """读 GGUF 的 `qwen3vl.n_deepstack_layers`（u32），缺键返回 0。
+
+    为什么必须自己读：llama.cpp 用 `get_key(..., required=false)`，缺键不报错、
+    静默取 0 → `n_embd_inp = n_embd × (1 + n_deepstack_layers)` 掉回 5120。
+    这时若按 20480 宽喂入会被按 5120 步长越界读，`rc=0` 不报错、只出垃圾。
+    所以喂之前必须确认这个键在、值对。
+    """
+    try:
+        st = os.stat(path)
+        ck = (path, st.st_size, int(st.st_mtime))
+    except OSError:
+        ck = None
+    if ck and ck in _GGUF_DS_CACHE:
+        return _GGUF_DS_CACHE[ck]
+
+    import struct
+    want = b"qwen3vl.n_deepstack_layers"
+    n = 0
+    with open(path, "rb") as f:
+        head = f.read(24)
+        if len(head) < 24 or head[:4] != b"GGUF":
+            raise RuntimeError("不是 GGUF 文件：%s" % path)
+        n_kv = struct.unpack_from("<Q", head, 16)[0]
+        buf, pos = b"", 0
+
+        def need(k):
+            nonlocal buf, pos
+            while len(buf) - pos < k:
+                more = f.read(max(8 << 20, k))
+                if not more:
+                    raise RuntimeError("GGUF 头部读穿（没找到 %s）" % want.decode())
+                buf = buf[pos:] + more
+                pos = 0
+
+        for _ in range(n_kv):
+            need(8)
+            klen = struct.unpack_from("<Q", buf, pos)[0]
+            pos += 8
+            need(klen)
+            key = buf[pos:pos + klen]
+            pos += klen
+            need(4)
+            vt = struct.unpack_from("<I", buf, pos)[0]
+            pos += 4
+            if vt == 8:                                   # string
+                need(8)
+                slen = struct.unpack_from("<Q", buf, pos)[0]
+                pos += 8
+                need(slen)
+                pos += slen
+            elif vt == 9:                                 # array
+                need(12)
+                et = struct.unpack_from("<I", buf, pos)[0]
+                cnt = struct.unpack_from("<Q", buf, pos + 4)[0]
+                pos += 12
+                if et == 8:                               # 字符串数组：逐个跳
+                    for _ in range(cnt):
+                        need(8)
+                        slen = struct.unpack_from("<Q", buf, pos)[0]
+                        pos += 8
+                        need(slen)
+                        pos += slen
+                else:
+                    sz = _GGUF_SCALAR_SZ.get(et)
+                    if sz is None:
+                        raise RuntimeError("GGUF 未知数组元素类型 %d" % et)
+                    need(sz * cnt)
+                    pos += sz * cnt
+            else:
+                sz = _GGUF_SCALAR_SZ.get(vt)
+                if sz is None:
+                    raise RuntimeError("GGUF 未知值类型 %d" % vt)
+                if key == want:
+                    if vt != 4:
+                        raise RuntimeError("%s 不是 u32（type=%d）" % (want.decode(), vt))
+                    need(sz)
+                    n = struct.unpack_from("<I", buf, pos)[0]
+                    break
+                need(sz)
+                pos += sz
+    if ck:
+        _GGUF_DS_CACHE[ck] = n
+    return n
+
+
+# 缓存模式盐：deepstack 注入方式变了，旧 cond.npy（5120 宽 + 输入侧近似）必须失效。
+# 不加盐的话指纹不变，会静默命中旧质量——和 _iter_pairs 漏判是同一类坑。
+_FP_MODE = "ds-inject-20480"
+
+
 def _fingerprint(pairs):
-    """对 token_weight_pairs 取内容指纹：prompt 文本 + 参考图像素 + 权重。"""
+    """对 token_weight_pairs 取内容指纹：缓存模式盐 + prompt 文本 + 参考图像素 + 权重。"""
     h = hashlib.sha1()
+    h.update(b"M" + _FP_MODE.encode("utf-8"))
     for item, w in _iter_pairs(pairs):
         if isinstance(item, str):
             h.update(b"T")
@@ -200,7 +297,7 @@ def _fingerprint(pairs):
 # ModelPatcher / dynamic-vram 包装会让 self.transformer(...) 走不到实例属性，
 # 表现为 encode hook 进了、forward hook 不进（抓取只落 pairs.pkl 没有 embeds）。
 _CFG = {"mode": ACCEL_NATIVE, "root": None, "cond_file": None,
-        "te_path": None, "gguf": None, "ngl": 30, "deep": 1.1}
+        "te_path": None, "gguf": None, "ngl": 30}
 _PATCHED = {"hooks": False}
 
 
@@ -250,9 +347,14 @@ def _seq_of(pairs):
             return x
 
 
-def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_bf16=True):
+def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
     """就地重建 conditioning：视觉塔(GPU) + 文本查表 + M-RoPE + llama.cpp。
-    返回 (cond[1,N,5120] float32, tags[N] int64, N)。"""
+    返回 (cond[1,N,5120] float32, tags[N] int64, N)。
+
+    deepstack 走**真注入**：按 `n_embd_inp = 5120 × (1 + n_deepstack_layers)` 宽喂入，
+    三层 deepstack 填进 `5120×(k+1)` 槽位，由 llama.cpp 在第 0/1/2 层相加。
+    GGUF 缺 `qwen3vl.n_deepstack_layers` 时直接报错（宁可回退原生，也不越界读出垃圾）。
+    """
     import gc
     import ctypes as C
     import comfy.ops
@@ -261,12 +363,25 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_b
     from comfy.text_encoders.qwen_vl import process_qwen2vl_images, qwen2vl_mrope_position_ids
     from safetensors import safe_open
 
+    n_ds = _gguf_n_deepstack(gguf_path)
+    if n_ds <= 0:
+        raise RuntimeError(
+            "GGUF 缺 qwen3vl.n_deepstack_layers（llama.cpp 会静默按 0 处理，"
+            "n_embd_inp 掉回 5120；此时喂 20480 宽会被越界读成垃圾且 rc=0）。"
+            "请先给 GGUF 补上该键（=3），或改用原生编码。")
+    wide = 5120 * (1 + n_ds)
+    print("%s deepstack 真注入：n_deepstack_layers=%d → n_embd_inp=%d"
+          % (tag, n_ds, wide), flush=True)
+
     t0 = time.time()
     seq = _seq_of(pairs)
     n_img = sum(1 for it in seq if isinstance(it[0], dict))
     n_tok = len(seq) - n_img
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    td = torch.bfloat16 if (use_bf16 and dev.type == "cuda") else torch.float32
+    # 视觉塔必须 float32：原生 comfy/text_encoders/qwen3vl.py:67 就是 fp32 喂入。
+    # 曾用 bf16，实测同一输入 cos 从 0.9925 掉到 0.9865（视觉段 0.9924 → 0.9865，
+    # 1014 个视觉 token 里 185 个 cos<0.999、最差 0.66），代价只有视觉塔 11s → 15s。
+    td = torch.float32
     print("%s 就地重建：文本 %d / 图 %d" % (tag, n_tok, n_img), flush=True)
 
     vis, grids = [], []
@@ -294,15 +409,16 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_b
         gc.collect(); torch.cuda.empty_cache()
         print("%s   视觉塔 %d 图 %.1fs" % (tag, n_img, time.time() - t0), flush=True)
 
-    blocks, embeds_info, pos = [], [], 0
+    blocks, deeps, embeds_info, pos = [], [], [], 0
     for it in seq:
         if isinstance(it[0], dict):
             m, dl = vis[len(blocks)]
-            emb = m.copy()
-            for k in range(len(dl)):
-                emb += deep * dl[k]
-            blocks.append(emb)
-            n = emb.shape[0]
+            if len(dl) != n_ds:
+                raise RuntimeError("视觉塔给出 %d 层 deepstack，GGUF 声明 %d 层，对不上"
+                                   % (len(dl), n_ds))
+            blocks.append(m)          # 不再做输入侧近似
+            deeps.append(dl)
+            n = m.shape[0]
             embeds_info.append({"type": "image", "index": pos, "size": n,
                                 "extra": {"grid": grids[len(blocks) - 1],
                                           "deepstack": [torch.from_numpy(d) for d in dl]}})
@@ -318,14 +434,17 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_b
     del emb_w
     gc.collect()
 
-    X = np.zeros((total, 5120), dtype=np.float32)
+    X = np.zeros((total, wide), dtype=np.float32)
     ti = vi = cur = 0
     for it in seq:
         if isinstance(it[0], dict):
             b = blocks[vi]; n = b.shape[0]
-            X[cur:cur + n] = b; cur += n; vi += 1
+            X[cur:cur + n, :5120] = b
+            for k in range(n_ds):          # deepstack 槽：5120×(k+1)，llama.cpp 按层取用
+                X[cur:cur + n, 5120 * (k + 1):5120 * (k + 2)] = deeps[vi][k]
+            cur += n; vi += 1
         else:
-            X[cur] = txt[ti]; cur += 1; ti += 1
+            X[cur, :5120] = txt[ti]; cur += 1; ti += 1
 
     POS = np.zeros((4, total), dtype=np.int32)
     if n_img:
@@ -357,8 +476,8 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_b
     L.llama_set_embeddings(ctx, True)
     llm._ctx.memory_clear(True)
     Xc = np.ascontiguousarray(X, dtype=np.float32)
-    b = L.llama_batch_init(4 * total, 5120, 1)
-    C.memmove(b.embd, Xc.ctypes.data, total * 5120 * 4)
+    b = L.llama_batch_init(4 * total, wide, 1)
+    C.memmove(b.embd, Xc.ctypes.data, total * wide * 4)
     for i in range(total):
         b.n_seq_id[i] = 1
         b.seq_id[i][0] = 0
@@ -383,7 +502,8 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_b
 
     os.makedirs(out_dir, exist_ok=True)
     np.save(os.path.join(out_dir, "cond.npy"), cond)
-    np.save(os.path.join(out_dir, "embeds.npy"), X)
+    # embeds.npy 保持文档里的 N×5120 口径（纯输入 embeddings，不含 deepstack 槽）
+    np.save(os.path.join(out_dir, "embeds.npy"), X[:, :5120])
     np.save(os.path.join(out_dir, "pos.npy"), POS)
     if n_img:
         tags = np.asarray(mm_text.token_tags_from_embeds_info(total, embeds_info)).astype(np.int64).ravel()
@@ -393,7 +513,8 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30, deep=1.1, use_b
     with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({"seq": int(total), "text_tokens": int(n_tok), "images": int(n_img),
                    "vision_ranges": [[int(e["index"]), int(e["size"])] for e in embeds_info],
-                   "deep": deep, "ngl": ngl, "gguf": os.path.basename(gguf_path),
+                   "ds_layers": int(n_ds), "n_embd_inp": int(wide),
+                   "ngl": ngl, "gguf": os.path.basename(gguf_path),
                    "rms_median": float(np.median(np.sqrt((H ** 2).mean(axis=1)))),
                    "t": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
     print("%s   完成 %.1fs → %s" % (tag, time.time() - t0, out_dir), flush=True)
@@ -521,7 +642,7 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
         try:
             cond, tags_np, total = _build_cond(
                 pairs, d, tag, te, gguf,
-                ngl=int(_CFG.get("ngl", 30)), deep=float(_CFG.get("deep", 1.1)))
+                ngl=int(_CFG.get("ngl", 30)))
         except Exception as e:
             print("%s ⚠️ 就地重建失败，回退原生编码：%s" % (tag, e))
             import traceback
@@ -570,8 +691,6 @@ class H3ClipAccel:
                                          "tooltip": "就地重建用的 GGUF；留空=TE 同目录的 Q4_K_M，也可写绝对路径。"}),
                 "ngl": ("INT", {"default": 30, "min": 0, "max": 99, "step": 1, "advanced": True,
                                 "tooltip": "llama.cpp 上卡层数。50 层里 30 层最划算（实测 346~506 t/s）。"}),
-                "deep": ("FLOAT", {"default": 1.1, "min": 0.0, "max": 2.0, "step": 0.1, "advanced": True,
-                                   "tooltip": "deepstack 输入侧近似系数。1.1=实测最优（视觉段余弦 0.813）；0=完全不加。"}),
                 "vram_gb": ("FLOAT", {"default": 10.0, "min": 6.0, "max": 14.0,
                                       "step": 0.5, "advanced": True,
                                       "tooltip": "仅「部分上卡」生效：给编码器的显存预算，其余层留内存按需搬。"}),
@@ -672,7 +791,7 @@ class H3ClipAccel:
 
     def load_clip(self, clip_name, type="minimax", accel=ACCEL_NATIVE,
                   cache_dir=_DEFAULT_CACHE, cond_file="", gguf_name="",
-                  ngl=30, deep=1.1, vram_gb=10.0, strict=_FALLBACK,
+                  ngl=30, vram_gb=10.0, strict=_FALLBACK,
                   precheck="开（先算显存再加载）"):
         t0 = time.time()
 
@@ -684,7 +803,6 @@ class H3ClipAccel:
         _CFG["root"] = _cache_root(cache_dir) if llama else None
         _CFG["cond_file"] = (cond_file or "").strip() or None
         _CFG["ngl"] = int(ngl)
-        _CFG["deep"] = float(deep)
         _CFG["te_path"] = None
         _CFG["gguf"] = None
         _ensure_class_hooks()
@@ -719,11 +837,21 @@ class H3ClipAccel:
             if te_full:
                 _CFG["te_path"] = te_full
                 gname = (gguf_name or "").strip() or "qwen3vl-32B-MiniMax-H3-Q4_K_M-llamacpp.gguf"
-                gpath = gname if os.path.isabs(gname) else os.path.join(os.path.dirname(te_full), gname)
-                _CFG["gguf"] = gpath if os.path.exists(gpath) else None
+                # GGUF 常和 TE 分目录放（TE 在 text_encoders\MiniMax-H3\、GGUF 在 text_encoders\）。
+                # 只在 TE 同目录找会静默找不到 → 缓存未命中就回退原生，而 llama 档 TE 留在 CPU，
+                # 原生 32B 在 CPU 上要跑十几分钟，等于卡死。候选目录：TE 目录 / 其上级 / 各 text_encoders 根。
+                cands = [gname] if os.path.isabs(gname) else []
+                te_dir = os.path.dirname(te_full)
+                for base in [te_dir, os.path.dirname(te_dir)] + list(
+                        folder_paths.get_folder_paths("text_encoders") or []):
+                    if not os.path.isabs(gname):
+                        cands.append(os.path.join(base, gname))
+                gpath = next((p for p in cands if os.path.exists(p)), None)
+                _CFG["gguf"] = gpath
                 print("[H3-ENC] 就地重建素材：TE=%s | GGUF=%s（%s）"
-                      % (os.path.basename(te_full), os.path.basename(gpath),
-                         "可用" if _CFG["gguf"] else "缺失，缓存未命中时回退原生"))
+                      % (os.path.basename(te_full),
+                         os.path.basename(gpath) if gpath else gname,
+                         "可用" if gpath else "缺失，缓存未命中时回退原生"))
             else:
                 print("[H3-ENC] ⚠️ 拿不到 TE 全路径，缓存未命中时会回退原生")
 
