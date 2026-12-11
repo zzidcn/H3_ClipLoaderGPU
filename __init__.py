@@ -328,7 +328,8 @@ _PATCHED = {"hooks": False}
 _DEBUG_FILES = ("pairs.pkl", "vis_cache.npz", "vis_merged.npy",
                 "vis_deep0.npy", "vis_deep1.npy", "vis_deep2.npy",
                 "embeds.npy", "pos.npy")
-_DEBUG_GLOBS = ("*_backup.npy", "cond_v15x*.npy", "*.tmp")
+_DEBUG_GLOBS = ("*_backup.npy", "cond_v15x*.npy", "*.tmp", "*.tmp.npy",
+                "cond_tmp.npy")
 
 
 def _dir_mb(p):
@@ -792,8 +793,10 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
     print("%s   llama.cpp %d token %.2fs（%.0f t/s）" % (tag, total, dt, total / max(dt, 1e-6)), flush=True)
 
     os.makedirs(out_dir, exist_ok=True)
-    # cond.npy 先写临时名再原子替换：中途崩掉不会留下「有 cond 没 meta」的半份
-    tmp = os.path.join(out_dir, "cond.npy.tmp")
+    # cond.npy 先写临时名再原子替换：中途崩掉不会留下「有 cond 没 meta」的半份。
+    # 临时名必须以 .npy 结尾 —— np.save("x.tmp") 会自动补成 "x.tmp.npy"，
+    # 写成 cond.npy.tmp 会导致 os.replace 找不到源文件、整段回退原生编码。
+    tmp = os.path.join(out_dir, "cond_tmp.npy")
     np.save(tmp, cond)
     os.replace(tmp, os.path.join(out_dir, "cond.npy"))
     # embeds.npy 保持文档里的 N×5120 口径（纯输入 embeddings，不含 deepstack 槽）
