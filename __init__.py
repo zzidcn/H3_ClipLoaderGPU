@@ -67,7 +67,9 @@ v1.6.2：① 原生回退路径的视觉塔也打同一个实例补丁（单图 
 import hashlib
 import json
 import os
+import pathlib
 import pickle
+import shutil
 import time
 import types
 
@@ -306,8 +308,71 @@ def _fingerprint(pairs):
 # ModelPatcher / dynamic-vram 包装会让 self.transformer(...) 走不到实例属性，
 # 表现为 encode hook 进了、forward hook 不进（抓取只落 pairs.pkl 没有 embeds）。
 _CFG = {"mode": ACCEL_NATIVE, "root": None, "cond_file": None,
-        "te_path": None, "gguf": None, "ngl": 30}
+        "te_path": None, "gguf": None, "ngl": 30,
+        # 缓存保留策略：keep=份数上限（0=不限），max_gb=容量上限（0=不限）
+        "keep": 20, "max_gb": 0.0}
 _PATCHED = {"hooks": False}
+
+
+# ────────────────────────────────────────────────────────────
+# 缓存保留策略（v1.6.4）
+# 一份缓存 = tokens × 40 KB（cond.npy 与 embeds.npy 各 20 KB/token，
+# 都是 N×5120×4 字节）。实测 5545 token = 216.7 MB，一集 6 段 ≈ 1.3 GB。
+# 以前只写不删，重启也不清 —— 现在按「份数」或「容量」自动裁剪。
+# 只处理指纹目录（目录里有 cond.npy），`cap_*` 抓取产物不动（那是调试用的原始输入）。
+# ────────────────────────────────────────────────────────────
+def _dir_mb(p):
+    try:
+        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) / 2 ** 20
+    except Exception:
+        return 0.0
+
+
+def _prune_cache(root, keep=20, max_gb=0.0, protect=None, tag="[H3-ENC]"):
+    """按份数/容量裁剪缓存目录；protect=刚写入的那一份，永不删。"""
+    if not root or not os.path.isdir(root):
+        return
+    keep = int(keep or 0)
+    max_bytes = float(max_gb or 0) * 2 ** 30
+    if keep <= 0 and max_bytes <= 0:
+        return                      # 两档都关 = 不清理（旧行为）
+    protect = os.path.abspath(protect) if protect else None
+    try:
+        cands = [d for d in pathlib.Path(root).iterdir()
+                 if d.is_dir() and (d / "cond.npy").exists()
+                 and not d.name.startswith("cap_")]
+    except Exception as e:
+        print("%s 缓存清理跳过：%s" % (tag, e), flush=True)
+        return
+    cands.sort(key=lambda d: d.stat().st_mtime, reverse=True)   # 新 → 旧
+    doomed = []
+    if keep > 0:
+        doomed += cands[keep:]
+    if max_bytes > 0:
+        total = sum(_dir_mb(d) for d in cands) * 2 ** 20
+        for d in reversed(cands):                                # 从最旧开始砍
+            if total <= max_bytes:
+                break
+            if d in doomed or (protect and os.path.abspath(str(d)) == protect):
+                continue
+            doomed.append(d)
+            total -= _dir_mb(d) * 2 ** 20
+    freed = 0.0
+    for d in doomed:
+        if protect and os.path.abspath(str(d)) == protect:
+            continue
+        mb = _dir_mb(d)
+        try:
+            shutil.rmtree(d)
+            freed += mb
+        except Exception as e:
+            print("%s 缓存删除失败 %s：%s" % (tag, d.name, e), flush=True)
+    left = [d for d in cands if d.exists()]
+    total_mb = sum(_dir_mb(d) for d in left)
+    if doomed:
+        print("%s 缓存清理：删 %d 份 / %.0f MB，现存 %d 份 / %.2f GB（keep=%d, max=%.1fGB）"
+              % (tag, len(doomed), freed, len(left), total_mb / 1024, keep, max_gb), flush=True)
+    return len(doomed)
 
 
 def _save_capture(embeds, embeds_info, grid_src, tag, d):
@@ -485,7 +550,19 @@ def _build_cond(pairs, out_dir, tag, te_path, gguf_path, ngl=30):
                    num_position_embeddings=2304, out_hidden_size=5120)
         vm = Qwen3VLVisionModel(cfg, device=dev, dtype=td, ops=comfy.ops.disable_weight_init)
         vm.load_state_dict(sd, strict=False)
-        vm = vm.to(dev).eval()
+        # 混精权重必须统一到 td：int8_convrot 的视觉塔是 matmul=bf16 / norm=fp32，
+        # 而 disable_weight_init 下权重是普通张量，`nn.Module.to()` 不会动它们。
+        # 于是 fp16 档报 "expected Float but found Half"（norm），
+        # fp32 档报 "mat1 and mat2 must have the same dtype, Float and BFloat16"（matmul）。
+        _cast = 0
+        for _p in list(vm.parameters()) + list(vm.buffers()):
+            if _p.is_floating_point() and _p.dtype != td:
+                _p.data = _p.data.to(td)
+                _cast += 1
+        if _cast:
+            print("%s   视觉塔权重统一到 %s（%d 个张量）"
+                  % (tag, str(td).replace("torch.", ""), _cast), flush=True)
+        vm = vm.to(device=dev, dtype=td).eval()
         _fast = _fast_patch_embed(vm.patch_embed)
         if _fast is not None:
             vm.patch_embed.forward = _fast
@@ -732,6 +809,9 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
             print("%s 命中缓存 %s：%s 用时 %.0f ms（视觉 tag %d 个）"
                   % (tag, fp, tuple(x.shape), (time.time() - t0) * 1000, int((tags == 0).sum())),
                   flush=True)
+            # 命中也要顺手裁一次：份数上限可能已被别的任务撑爆，而这条路径不写新缓存
+            _prune_cache(root, _CFG.get("keep", 20), _CFG.get("max_gb", 0.0),
+                         protect=d, tag=tag)
             return (x, None, {"minimax_token_tags": tags})
 
         # 缓存缺失：先看有没有算的条件
@@ -759,6 +839,9 @@ def _ensure_class_hooks(tag="[H3-ENC]"):
             import traceback
             traceback.print_exc()
             return _orig(self, pairs)
+        # 新写完一份，按份数/容量裁一次（刚写的那份受保护）
+        _prune_cache(root, _CFG.get("keep", 20), _CFG.get("max_gb", 0.0),
+                     protect=d, tag=tag)
         return (torch.from_numpy(cond), None,
                 {"minimax_token_tags": torch.from_numpy(tags_np)})
 
@@ -807,6 +890,14 @@ class H3ClipAccel:
                                       "tooltip": "仅「部分上卡」生效：给编码器的显存预算，其余层留内存按需搬。"}),
                 "strict": ([_FALLBACK, "是（放不下直接报错）"],),
                 "precheck": (["开（先算显存再加载）", "关（直接加载）"],),
+                "cache_keep": ("INT", {"default": 20, "min": 0, "max": 100000, "step": 1,
+                                       "advanced": True,
+                                       "tooltip": "缓存保留份数上限，超出时按最旧优先删除；"
+                                                  "0 = 不限份数。一份约 tokens×40KB（5545 token≈217MB）。"}),
+                "cache_max_gb": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20000.0, "step": 0.5,
+                                           "advanced": True,
+                                           "tooltip": "缓存总容量上限（GB），超出时从最旧开始删；"
+                                                      "0 = 不限容量。与份数上限任一先触发即清理。"}),
             },
         }
 
@@ -903,7 +994,7 @@ class H3ClipAccel:
     def load_clip(self, clip_name, type="minimax", accel=ACCEL_NATIVE,
                   cache_dir=_DEFAULT_CACHE, cond_file="", gguf_name="",
                   ngl=30, vram_gb=10.0, strict=_FALLBACK,
-                  precheck="开（先算显存再加载）"):
+                  precheck="开（先算显存再加载）", cache_keep=20, cache_max_gb=0.0):
         t0 = time.time()
 
         # llama.cpp 两档：编码器本身仍按 CPU 起，只有视觉塔和 hook 上卡
@@ -914,6 +1005,8 @@ class H3ClipAccel:
         _CFG["root"] = _cache_root(cache_dir) if llama else None
         _CFG["cond_file"] = (cond_file or "").strip() or None
         _CFG["ngl"] = int(ngl)
+        _CFG["keep"] = int(cache_keep or 0)
+        _CFG["max_gb"] = float(cache_max_gb or 0)
         _CFG["te_path"] = None
         _CFG["gguf"] = None
         _ensure_class_hooks()
